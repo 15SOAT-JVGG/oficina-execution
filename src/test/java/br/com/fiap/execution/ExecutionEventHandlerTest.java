@@ -33,6 +33,12 @@ class ExecutionEventHandlerTest {
         + "\"sagaId\":\"" + UUID.randomUUID() + "\",\"correlationId\":\"" + UUID.randomUUID() + "\","
         + "\"data\":{\"estimateId\":\"" + UUID.randomUUID() + "\",\"parts\":{}}}";
     assertThrows(IllegalArgumentException.class, () -> handler.handle(request, null));
+    String nonPositiveQuantity = "{\"version\":1,\"type\":\"work-order.estimate-submission-requested\","
+        + "\"eventId\":\"" + UUID.randomUUID() + "\",\"workOrderId\":\"" + UUID.randomUUID() + "\","
+        + "\"sagaId\":\"" + UUID.randomUUID() + "\",\"correlationId\":\"" + UUID.randomUUID() + "\","
+        + "\"data\":{\"estimateId\":\"" + UUID.randomUUID() + "\",\"parts\":[{\"partId\":\""
+        + UUID.randomUUID() + "\",\"quantity\":0}]}}";
+    assertThrows(IllegalArgumentException.class, () -> handler.handle(nonPositiveQuantity, null));
   }
 
   private static class NoopPort implements ReservationPort {

@@ -50,7 +50,7 @@ class ReservationIT {
     stock.adjust(part, 5);
     String payload = request(event, workOrder, estimate, part, 3);
     publish("os-events.fifo", payload, workOrder.toString(), event.toString(), "00-abc-def-01");
-    var response = receive("parts.reserved");
+    var response = receiveFor(workOrder, estimate, "parts.reserved");
     assertEquals("parts.reserved", response.type);
     assertEquals(estimate.toString(), response.body.path("data").path("reservationId").asText());
     assertEquals("00-abc-def-01", response.traceparent);
@@ -66,23 +66,24 @@ class ReservationIT {
     stock.adjust(part, 1);
     stock.adjust(extra, 0);
     UUID orderA = UUID.randomUUID(), orderB = UUID.randomUUID();
+    UUID estimateA = UUID.randomUUID(), estimateB = UUID.randomUUID();
     try (var pool = Executors.newFixedThreadPool(2)) {
       var gate = new CountDownLatch(1);
       var tasks = List.of(
-          pool.submit(() -> { gate.await(); publish("os-events.fifo", request(UUID.randomUUID(), orderA, UUID.randomUUID(), part, 1), orderA.toString(), UUID.randomUUID().toString(), null); return null; }),
-          pool.submit(() -> { gate.await(); publish("os-events.fifo", request(UUID.randomUUID(), orderB, UUID.randomUUID(), part, 1), orderB.toString(), UUID.randomUUID().toString(), null); return null; }));
+          pool.submit(() -> { gate.await(); publish("os-events.fifo", request(UUID.randomUUID(), orderA, estimateA, part, 1), orderA.toString(), UUID.randomUUID().toString(), null); return null; }),
+          pool.submit(() -> { gate.await(); publish("os-events.fifo", request(UUID.randomUUID(), orderB, estimateB, part, 1), orderB.toString(), UUID.randomUUID().toString(), null); return null; }));
       gate.countDown();
       tasks.forEach(f -> { try { f.get(10, TimeUnit.SECONDS); } catch (Exception e) { throw new RuntimeException(e); } });
     }
-    var a = receive("parts.reserved", "parts.reservation-failed");
-    var b = receive(a.type.equals("parts.reserved") ? "parts.reservation-failed" : "parts.reserved");
+    var a = receiveFor(orderA, estimateA, null);
+    var b = receiveFor(orderB, estimateB, null);
     assertNotEquals(a.type, b.type);
     assertEquals(Set.of("parts.reserved", "parts.reservation-failed"), Set.of(a.type, b.type));
     assertEquals(0, stock.get(part).orElseThrow().balance());
 
     UUID estimate = UUID.randomUUID(), order = UUID.randomUUID();
     publish("os-events.fifo", request(UUID.randomUUID(), order, estimate, part, 1, extra, 1), order.toString(), UUID.randomUUID().toString(), null);
-    var failure = receive("parts.reservation-failed");
+    var failure = receiveFor(order, estimate, "parts.reservation-failed");
     assertEquals("parts.reservation-failed", failure.type);
     assertEquals("INSUFFICIENT_PART_STOCK", failure.body.path("data").path("code").asText());
     assertEquals(0, stock.get(part).orElseThrow().balance());
@@ -97,17 +98,17 @@ class ReservationIT {
     assertEquals(0, awaitBalance(part));
     stock.adjust(part, 4);
     publish("os-events.fifo", request(UUID.randomUUID(), workOrder, estimate, part, 3), workOrder.toString(), UUID.randomUUID().toString(), null);
-    assertEquals("parts.reserved", receive("parts.reserved").type);
+    assertEquals("parts.reserved", receiveFor(workOrder, estimate, "parts.reserved").type);
     assertEquals(1, stock.get(part).orElseThrow().balance());
 
     String release = envelope(UUID.randomUUID(), "estimate.rejected", workOrder.toString(),
         "\"data\":{\"estimateId\":\"" + estimate + "\"}");
     publish("billing-events.fifo", release, workOrder.toString(), UUID.randomUUID().toString(), null);
-    assertEquals("parts.released", receive("parts.released").type);
+    assertEquals("parts.released", receiveFor(workOrder, estimate, "parts.released").type);
     assertEquals(4, stock.get(part).orElseThrow().balance());
     publish("billing-events.fifo", envelope(UUID.randomUUID(), "estimate.expired", workOrder.toString(),
         "\"data\":{\"estimateId\":\"" + estimate + "\"}"), workOrder.toString(), UUID.randomUUID().toString(), null);
-    assertEquals("parts.released", receive("parts.released").type);
+    assertEquals("parts.released", receiveFor(workOrder, estimate, "parts.released").type);
     assertEquals(4, stock.get(part).orElseThrow().balance());
   }
 
@@ -164,6 +165,29 @@ class ReservationIT {
     assertEquals(4, stock.get(part).orElseThrow().balance());
   }
 
+  @Test
+  void concurrentRedeliveryOfSameEventChangesStockOnlyOnce() throws Exception {
+    UUID part = UUID.randomUUID(), order = UUID.randomUUID(), estimate = UUID.randomUUID();
+    stock.adjust(part, 4);
+    UUID event = UUID.randomUUID();
+    var command = reserve(event, order, estimate, new PartQuantity(part, 3));
+    var start = new CountDownLatch(1);
+    try (var pool = Executors.newFixedThreadPool(2)) {
+      var first = pool.submit(() -> { start.await(); return reservations.reserve(command); });
+      var duplicate = pool.submit(() -> { start.await(); return reservations.reserve(command); });
+      start.countDown();
+      assertEquals(ReservationOutcome.Status.RESERVED, first.get(10, TimeUnit.SECONDS).status());
+      assertEquals(ReservationOutcome.Status.RESERVED, duplicate.get(10, TimeUnit.SECONDS).status());
+    }
+    assertEquals(1, stock.get(part).orElseThrow().balance());
+
+    UUID releaseEvent = UUID.randomUUID();
+    var release = release(releaseEvent, order, estimate);
+    assertEquals(ReservationOutcome.Status.RELEASED, reservations.release(release).status());
+    assertEquals(ReservationOutcome.Status.RELEASED, reservations.release(release).status());
+    assertEquals(4, stock.get(part).orElseThrow().balance());
+  }
+
   private ReservePartsCommand reserve(UUID event, UUID order, UUID estimate, PartQuantity... parts) {
     return new ReservePartsCommand(event, order, estimate, UUID.randomUUID(), UUID.randomUUID(),
         List.of(parts), "00-abc-def-01");
@@ -198,13 +222,23 @@ class ReservationIT {
   }
 
   private record Event(String type, String traceparent, com.fasterxml.jackson.databind.JsonNode body) {}
+  private Event receiveFor(UUID workOrder, UUID estimate, String type) throws Exception {
+    return receive(event -> workOrder.toString().equals(event.body.path("workOrderId").asText())
+        && estimate.toString().equals(event.body.path("data").path("estimateId").asText())
+        && (type == null || type.equals(event.type)));
+  }
+
   private Event receive(String... expectedTypes) throws Exception {
+    var expected = Set.of(expectedTypes);
+    return receive(event -> expected.contains(event.type));
+  }
+
+  private Event receive(java.util.function.Predicate<Event> matches) throws Exception {
     String endpoint = TestResources.endpoint;
     String queue = endpoint + "/queue/us-east-1/000000000000/assert-events.fifo";
     try (var sqs = SqsClient.builder().endpointOverride(java.net.URI.create(endpoint)).region(Region.US_EAST_1)
         .credentialsProvider(StaticCredentialsProvider.create(AwsBasicCredentials.create("local", "local"))).build()) {
       long deadline = System.nanoTime() + Duration.ofSeconds(30).toNanos();
-      var expected = Set.of(expectedTypes);
       while (System.nanoTime() < deadline) {
         var messages = sqs.receiveMessage(r -> r.queueUrl(queue).waitTimeSeconds(1).messageAttributeNames("All")).messages();
         if (!messages.isEmpty()) {
@@ -213,7 +247,7 @@ class ReservationIT {
           var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
           var body = mapper.readTree(message.body());
           var event = new Event(body.path("type").asText(), Optional.ofNullable(message.messageAttributes().get("traceparent")).map(value -> value.stringValue()).orElse(null), body);
-          if (expected.contains(event.type)) return event;
+          if (matches.test(event)) return event;
         }
       }
     }
