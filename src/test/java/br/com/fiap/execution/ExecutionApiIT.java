@@ -40,6 +40,16 @@ class ExecutionApiIT {
     given().get("/execution/queue").then().statusCode(401);
     given().auth().oauth2(token).get("/execution/queue").then().statusCode(200)
         .body("find { it.workOrderId == '%s' }.status".formatted(workOrder), org.hamcrest.Matchers.equalTo("ENQUEUED"));
+    given().auth().oauth2(token).contentType("application/json").body("null")
+        .post("/execution/work-orders/" + workOrder + "/services").then().statusCode(400);
+    given().auth().oauth2(token).contentType("application/json").body(Map.of("price", 5))
+        .post("/execution/work-orders/" + workOrder + "/services").then().statusCode(400);
+    given().auth().oauth2(token).contentType("application/json").body(Map.of("description", "  ", "price", 5))
+        .post("/execution/work-orders/" + workOrder + "/services").then().statusCode(400);
+    given().auth().oauth2(token).contentType("application/json").body(Map.of("description", "Reparo"))
+        .post("/execution/work-orders/" + workOrder + "/services").then().statusCode(400);
+    given().auth().oauth2(token).contentType("application/json").body(Map.of("description", "Reparo", "price", 0))
+        .post("/execution/work-orders/" + workOrder + "/services").then().statusCode(400);
     given().auth().oauth2(token).contentType("application/json").body(Map.of("description", "Reparo", "price", 25.5))
         .post("/execution/work-orders/" + workOrder + "/services").then().statusCode(200).body("labor.size()", org.hamcrest.Matchers.equalTo(1));
     UUID serviceItemId = UUID.randomUUID();
