@@ -1,0 +1,277 @@
+package br.com.fiap.execution;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+import br.com.fiap.execution.adapter.out.DynamoStockAdapter;
+import br.com.fiap.execution.adapter.out.DynamoReservationAdapter;
+import br.com.fiap.execution.application.command.RegisterPartCommand;
+import br.com.fiap.execution.application.command.ReleasePartsCommand;
+import br.com.fiap.execution.application.command.ReservationOutcome;
+import br.com.fiap.execution.application.command.ReservePartsCommand;
+import br.com.fiap.execution.domain.PartQuantity;
+import io.quarkus.test.common.QuarkusTestResource;
+import io.quarkus.test.junit.QuarkusTest;
+import jakarta.inject.Inject;
+import java.time.Duration;
+import java.util.*;
+import java.util.concurrent.*;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.BeforeEach;
+import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
+import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
+import software.amazon.awssdk.regions.Region;
+import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
+import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
+import software.amazon.awssdk.services.sns.SnsClient;
+import software.amazon.awssdk.services.sns.model.MessageAttributeValue;
+import software.amazon.awssdk.services.sqs.SqsClient;
+import software.amazon.awssdk.services.sqs.model.Message;
+
+@QuarkusTest
+@QuarkusTestResource(TestResources.class)
+class ReservationIT {
+  @Inject DynamoStockAdapter stock;
+  @Inject DynamoReservationAdapter reservations;
+  private final ConcurrentLinkedQueue<Event> unmatchedResponses = new ConcurrentLinkedQueue<>();
+
+  @BeforeEach
+  void clearResponseQueue() throws Exception {
+    unmatchedResponses.clear();
+    String endpoint = TestResources.endpoint;
+    try (var sqs = SqsClient.builder().endpointOverride(java.net.URI.create(endpoint)).region(Region.US_EAST_1)
+        .credentialsProvider(StaticCredentialsProvider.create(AwsBasicCredentials.create("local", "local"))).build()) {
+      String queue = endpoint + "/queue/us-east-1/000000000000/assert-events.fifo";
+      var messages = sqs.receiveMessage(r -> r.queueUrl(queue).maxNumberOfMessages(10).waitTimeSeconds(1)).messages();
+      messages.forEach(message -> sqs.deleteMessage(r -> r.queueUrl(queue).receiptHandle(message.receiptHandle())));
+    }
+  }
+
+  @Test
+  void reservesAtomicallyAndDeduplicatesRequest() throws Exception {
+    UUID workOrder = UUID.randomUUID(), estimate = UUID.randomUUID(), part = UUID.randomUUID(), event = UUID.randomUUID();
+    stock.adjust(part, 5);
+    String payload = request(event, workOrder, estimate, part, 3);
+    publish("os-events.fifo", payload, workOrder.toString(), event.toString(), "00-abc-def-01");
+    var response = receiveFor(workOrder, estimate, "parts.reserved");
+    assertEquals("parts.reserved", response.type);
+    assertEquals(estimate.toString(), response.body.path("data").path("reservationId").asText());
+    assertEquals("00-abc-def-01", response.traceparent);
+    assertEquals(2, stock.get(part).orElseThrow().balance());
+
+    publish("os-events.fifo", payload, workOrder.toString(), event.toString(), null);
+    assertEquals(2, stock.get(part).orElseThrow().balance());
+  }
+
+  @Test
+  void concurrentWorkOrdersCompeteForLastUnitAndFailureIsAtomic() throws Exception {
+    UUID part = UUID.randomUUID(), extra = UUID.randomUUID();
+    stock.adjust(part, 1);
+    stock.adjust(extra, 0);
+    UUID orderA = UUID.randomUUID(), orderB = UUID.randomUUID();
+    UUID estimateA = UUID.randomUUID(), estimateB = UUID.randomUUID();
+    try (var pool = Executors.newFixedThreadPool(2)) {
+      var gate = new CountDownLatch(1);
+      var tasks = List.of(
+          pool.submit(() -> { gate.await(); publish("os-events.fifo", request(UUID.randomUUID(), orderA, estimateA, part, 1), orderA.toString(), UUID.randomUUID().toString(), null); return null; }),
+          pool.submit(() -> { gate.await(); publish("os-events.fifo", request(UUID.randomUUID(), orderB, estimateB, part, 1), orderB.toString(), UUID.randomUUID().toString(), null); return null; }));
+      gate.countDown();
+      tasks.forEach(f -> { try { f.get(10, TimeUnit.SECONDS); } catch (Exception e) { throw new RuntimeException(e); } });
+    }
+    var a = receiveFor(orderA, estimateA, null);
+    var b = receiveFor(orderB, estimateB, null);
+    assertNotEquals(a.type, b.type);
+    assertEquals(Set.of("parts.reserved", "parts.reservation-failed"), Set.of(a.type, b.type));
+    assertEquals(0, stock.get(part).orElseThrow().balance());
+
+    UUID estimate = UUID.randomUUID(), order = UUID.randomUUID();
+    publish("os-events.fifo", request(UUID.randomUUID(), order, estimate, part, 1, extra, 1), order.toString(), UUID.randomUUID().toString(), null);
+    var failure = receiveFor(order, estimate, "parts.reservation-failed");
+    assertEquals("parts.reservation-failed", failure.type);
+    assertEquals("INSUFFICIENT_PART_STOCK", failure.body.path("data").path("code").asText());
+    assertEquals(0, stock.get(part).orElseThrow().balance());
+  }
+
+  @Test
+  void partCreatedStartsAtZeroAndReleaseCannotDoubleCredit() throws Exception {
+    UUID part = UUID.randomUUID(), workOrder = UUID.randomUUID(), estimate = UUID.randomUUID();
+    String partCreated = envelope(UUID.randomUUID(), "part.created", null,
+        "\"data\":{\"partId\":\"" + part + "\"}");
+    publish("billing-events.fifo", partCreated, part.toString(), UUID.randomUUID().toString(), null);
+    assertEquals(0, awaitBalance(part));
+    stock.adjust(part, 4);
+    publish("os-events.fifo", request(UUID.randomUUID(), workOrder, estimate, part, 3), workOrder.toString(), UUID.randomUUID().toString(), null);
+    assertEquals("parts.reserved", receiveFor(workOrder, estimate, "parts.reserved").type);
+    assertEquals(1, stock.get(part).orElseThrow().balance());
+
+    String release = envelope(UUID.randomUUID(), "estimate.rejected", workOrder.toString(),
+        "\"data\":{\"estimateId\":\"" + estimate + "\"}");
+    publish("billing-events.fifo", release, workOrder.toString(), UUID.randomUUID().toString(), null);
+    assertEquals("parts.released", receiveFor(workOrder, estimate, "parts.released").type);
+    assertEquals(4, stock.get(part).orElseThrow().balance());
+    publish("billing-events.fifo", envelope(UUID.randomUUID(), "estimate.expired", workOrder.toString(),
+        "\"data\":{\"estimateId\":\"" + estimate + "\"}"), workOrder.toString(), UUID.randomUUID().toString(), null);
+    assertEquals("parts.released", receiveFor(workOrder, estimate, "parts.released").type);
+    assertEquals(4, stock.get(part).orElseThrow().balance());
+  }
+
+  @Test
+  void reservationReplayOwnershipAndReleasedEstimatePaths() {
+    UUID part = UUID.randomUUID(), order = UUID.randomUUID(), estimate = UUID.randomUUID();
+    stock.adjust(part, 5);
+    UUID firstEvent = UUID.randomUUID();
+    var first = reservations.reserve(reserve(firstEvent, order, estimate, new PartQuantity(part, 2)));
+    assertEquals(ReservationOutcome.Status.RESERVED, first.status());
+    assertEquals(3, stock.get(part).orElseThrow().balance());
+
+    var replay = reservations.reserve(reserve(firstEvent, order, estimate, new PartQuantity(part, 2)));
+    assertEquals(ReservationOutcome.Status.RESERVED, replay.status());
+    assertEquals(3, stock.get(part).orElseThrow().balance());
+
+    var sameEstimate = reservations.reserve(reserve(UUID.randomUUID(), order, estimate, new PartQuantity(part, 2)));
+    assertEquals(ReservationOutcome.Status.RESERVED, sameEstimate.status());
+    assertEquals(3, stock.get(part).orElseThrow().balance());
+    assertThrows(IllegalStateException.class, () -> reservations.reserve(
+        reserve(UUID.randomUUID(), UUID.randomUUID(), estimate, new PartQuantity(part, 1))));
+
+    var release = reservations.release(release(UUID.randomUUID(), order, estimate));
+    assertEquals(ReservationOutcome.Status.RELEASED, release.status());
+    assertEquals(5, stock.get(part).orElseThrow().balance());
+    var rejected = reservations.reserve(reserve(UUID.randomUUID(), order, estimate, new PartQuantity(part, 1)));
+    assertEquals(ReservationOutcome.Status.REJECTED, rejected.status());
+    assertEquals("RESERVATION_ALREADY_RELEASED", rejected.code());
+    assertEquals(5, stock.get(part).orElseThrow().balance());
+  }
+
+  @Test
+  void missingStockFailsAndDuplicatePartCreatedDoesNotResetBalance() {
+    UUID order = UUID.randomUUID(), estimate = UUID.randomUUID();
+    var missing = reservations.reserve(reserve(UUID.randomUUID(), order, estimate,
+        new PartQuantity(UUID.randomUUID(), 1)));
+    assertEquals(ReservationOutcome.Status.REJECTED, missing.status());
+    assertEquals("INSUFFICIENT_PART_STOCK", missing.code());
+
+    UUID part = UUID.randomUUID(), event = UUID.randomUUID();
+    reservations.registerPart(new RegisterPartCommand(event, part));
+    assertEquals(0, stock.get(part).orElseThrow().balance());
+    stock.adjust(part, 4);
+    reservations.registerPart(new RegisterPartCommand(event, part));
+    assertEquals(4, stock.get(part).orElseThrow().balance());
+    reservations.registerPart(new RegisterPartCommand(UUID.randomUUID(), part));
+    assertEquals(4, stock.get(part).orElseThrow().balance());
+
+    UUID releasedEstimate = UUID.randomUUID();
+    assertEquals(ReservationOutcome.Status.RELEASED,
+        reservations.release(release(UUID.randomUUID(), order, releasedEstimate)).status());
+    assertEquals(ReservationOutcome.Status.RELEASED,
+        reservations.release(release(UUID.randomUUID(), order, releasedEstimate)).status());
+    assertEquals(4, stock.get(part).orElseThrow().balance());
+  }
+
+  @Test
+  void concurrentRedeliveryOfSameEventChangesStockOnlyOnce() throws Exception {
+    UUID part = UUID.randomUUID(), order = UUID.randomUUID(), estimate = UUID.randomUUID();
+    stock.adjust(part, 4);
+    UUID event = UUID.randomUUID();
+    var command = reserve(event, order, estimate, new PartQuantity(part, 3));
+    var start = new CountDownLatch(1);
+    try (var pool = Executors.newFixedThreadPool(2)) {
+      var first = pool.submit(() -> { start.await(); return reservations.reserve(command); });
+      var duplicate = pool.submit(() -> { start.await(); return reservations.reserve(command); });
+      start.countDown();
+      assertEquals(ReservationOutcome.Status.RESERVED, first.get(10, TimeUnit.SECONDS).status());
+      assertEquals(ReservationOutcome.Status.RESERVED, duplicate.get(10, TimeUnit.SECONDS).status());
+    }
+    assertEquals(1, stock.get(part).orElseThrow().balance());
+
+    UUID releaseEvent = UUID.randomUUID();
+    var release = release(releaseEvent, order, estimate);
+    assertEquals(ReservationOutcome.Status.RELEASED, reservations.release(release).status());
+    assertEquals(ReservationOutcome.Status.RELEASED, reservations.release(release).status());
+    assertEquals(4, stock.get(part).orElseThrow().balance());
+  }
+
+  private ReservePartsCommand reserve(UUID event, UUID order, UUID estimate, PartQuantity... parts) {
+    return new ReservePartsCommand(event, order, estimate, UUID.randomUUID(), UUID.randomUUID(),
+        List.of(parts), "00-abc-def-01");
+  }
+
+  private ReleasePartsCommand release(UUID event, UUID order, UUID estimate) {
+    return new ReleasePartsCommand(event, order, estimate, UUID.randomUUID(), UUID.randomUUID(), null);
+  }
+
+  private long awaitBalance(UUID part) throws InterruptedException {
+    long deadline = System.nanoTime() + Duration.ofSeconds(12).toNanos();
+    while (System.nanoTime() < deadline) {
+      var current = stock.get(part);
+      if (current.isPresent()) return current.get().balance();
+      Thread.sleep(100);
+    }
+    fail("Timed out waiting for part.created to initialize stock");
+    return -1;
+  }
+
+  private void publish(String topic, String body, String group, String dedup, String traceparent) {
+    String endpoint = TestResources.endpoint;
+    String arn = "arn:aws:sns:us-east-1:000000000000:" + topic;
+    try (var sns = SnsClient.builder().endpointOverride(java.net.URI.create(endpoint)).region(Region.US_EAST_1)
+        .credentialsProvider(StaticCredentialsProvider.create(AwsBasicCredentials.create("local", "local"))).build()) {
+      var attributes = new HashMap<String, MessageAttributeValue>();
+      var root = new com.fasterxml.jackson.databind.ObjectMapper().readTree(body);
+      attributes.put("type", MessageAttributeValue.builder().dataType("String").stringValue(root.path("type").asText()).build());
+      if (traceparent != null) attributes.put("traceparent", MessageAttributeValue.builder().dataType("String").stringValue(traceparent).build());
+      sns.publish(r -> r.topicArn(arn).message(body).messageGroupId(group).messageDeduplicationId(dedup).messageAttributes(attributes));
+    } catch (Exception e) { throw new RuntimeException(e); }
+  }
+
+  private record Event(String type, String traceparent, com.fasterxml.jackson.databind.JsonNode body) {}
+  private Event receiveFor(UUID workOrder, UUID estimate, String type) throws Exception {
+    return receive(event -> workOrder.toString().equals(event.body.path("workOrderId").asText())
+        && estimate.toString().equals(event.body.path("data").path("estimateId").asText())
+        && (type == null || type.equals(event.type)));
+  }
+
+  private Event receive(String... expectedTypes) throws Exception {
+    var expected = Set.of(expectedTypes);
+    return receive(event -> expected.contains(event.type));
+  }
+
+  private Event receive(java.util.function.Predicate<Event> matches) throws Exception {
+    for (Event event : unmatchedResponses) {
+      if (matches.test(event) && unmatchedResponses.remove(event)) return event;
+    }
+    String endpoint = TestResources.endpoint;
+    String queue = endpoint + "/queue/us-east-1/000000000000/assert-events.fifo";
+    try (var sqs = SqsClient.builder().endpointOverride(java.net.URI.create(endpoint)).region(Region.US_EAST_1)
+        .credentialsProvider(StaticCredentialsProvider.create(AwsBasicCredentials.create("local", "local"))).build()) {
+      long deadline = System.nanoTime() + Duration.ofSeconds(30).toNanos();
+      while (System.nanoTime() < deadline) {
+        var messages = sqs.receiveMessage(r -> r.queueUrl(queue).waitTimeSeconds(1).messageAttributeNames("All")).messages();
+        if (!messages.isEmpty()) {
+          Message message = messages.get(0);
+          sqs.deleteMessage(r -> r.queueUrl(queue).receiptHandle(message.receiptHandle()));
+          var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
+          var body = mapper.readTree(message.body());
+          var event = new Event(body.path("type").asText(), Optional.ofNullable(message.messageAttributes().get("traceparent")).map(value -> value.stringValue()).orElse(null), body);
+          if (matches.test(event)) return event;
+          unmatchedResponses.add(event);
+        }
+      }
+    }
+    fail("Timed out waiting for Execution event");
+    return null;
+  }
+
+  private String request(UUID event, UUID order, UUID estimate, UUID part, long quantity, Object... more) {
+    // Build the array without relying on generated event classes.
+    var values = new ArrayList<String>(); values.add("{\"partId\":\"" + part + "\",\"quantity\":" + quantity + "}");
+    for (int i=0;i<more.length;i+=2) values.add("{\"partId\":\"" + more[i] + "\",\"quantity\":" + more[i+1] + "}");
+    return envelope(event, "work-order.estimate-submission-requested", order.toString(),
+        "\"data\":{\"estimateId\":\"" + estimate + "\",\"parts\":[" + String.join(",", values) + "]}");
+  }
+  private String envelope(UUID event, String type, String order, String data) {
+    return "{\"eventId\":\"" + event + "\",\"type\":\"" + type + "\",\"version\":1,"
+        + "\"sagaId\":\"" + UUID.randomUUID() + "\",\"correlationId\":\"" + UUID.randomUUID() + "\","
+        + (order == null ? "\"workOrderId\":null," : "\"workOrderId\":\"" + order + "\",")
+        + "\"occurredAt\":\"2026-12-05T12:00:00Z\"," + data + "}";
+  }
+}
