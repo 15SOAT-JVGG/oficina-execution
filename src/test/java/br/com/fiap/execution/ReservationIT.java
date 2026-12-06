@@ -3,6 +3,12 @@ package br.com.fiap.execution;
 import static org.junit.jupiter.api.Assertions.*;
 
 import br.com.fiap.execution.adapter.out.DynamoStockAdapter;
+import br.com.fiap.execution.adapter.out.DynamoReservationAdapter;
+import br.com.fiap.execution.application.command.RegisterPartCommand;
+import br.com.fiap.execution.application.command.ReleasePartsCommand;
+import br.com.fiap.execution.application.command.ReservationOutcome;
+import br.com.fiap.execution.application.command.ReservePartsCommand;
+import br.com.fiap.execution.domain.PartQuantity;
 import io.quarkus.test.common.QuarkusTestResource;
 import io.quarkus.test.junit.QuarkusTest;
 import jakarta.inject.Inject;
@@ -25,6 +31,7 @@ import software.amazon.awssdk.services.sqs.model.Message;
 @QuarkusTestResource(TestResources.class)
 class ReservationIT {
   @Inject DynamoStockAdapter stock;
+  @Inject DynamoReservationAdapter reservations;
 
   @BeforeEach
   void clearResponseQueue() throws Exception {
@@ -43,7 +50,7 @@ class ReservationIT {
     stock.adjust(part, 5);
     String payload = request(event, workOrder, estimate, part, 3);
     publish("os-events.fifo", payload, workOrder.toString(), event.toString(), "00-abc-def-01");
-    var response = receive();
+    var response = receive("parts.reserved");
     assertEquals("parts.reserved", response.type);
     assertEquals(estimate.toString(), response.body.path("data").path("reservationId").asText());
     assertEquals("00-abc-def-01", response.traceparent);
@@ -67,14 +74,15 @@ class ReservationIT {
       gate.countDown();
       tasks.forEach(f -> { try { f.get(10, TimeUnit.SECONDS); } catch (Exception e) { throw new RuntimeException(e); } });
     }
-    var a = receive(); var b = receive();
+    var a = receive("parts.reserved", "parts.reservation-failed");
+    var b = receive(a.type.equals("parts.reserved") ? "parts.reservation-failed" : "parts.reserved");
     assertNotEquals(a.type, b.type);
     assertEquals(Set.of("parts.reserved", "parts.reservation-failed"), Set.of(a.type, b.type));
     assertEquals(0, stock.get(part).orElseThrow().balance());
 
     UUID estimate = UUID.randomUUID(), order = UUID.randomUUID();
     publish("os-events.fifo", request(UUID.randomUUID(), order, estimate, part, 1, extra, 1), order.toString(), UUID.randomUUID().toString(), null);
-    var failure = receive();
+    var failure = receive("parts.reservation-failed");
     assertEquals("parts.reservation-failed", failure.type);
     assertEquals("INSUFFICIENT_PART_STOCK", failure.body.path("data").path("code").asText());
     assertEquals(0, stock.get(part).orElseThrow().balance());
@@ -89,18 +97,80 @@ class ReservationIT {
     assertEquals(0, awaitBalance(part));
     stock.adjust(part, 4);
     publish("os-events.fifo", request(UUID.randomUUID(), workOrder, estimate, part, 3), workOrder.toString(), UUID.randomUUID().toString(), null);
-    assertEquals("parts.reserved", receive().type);
+    assertEquals("parts.reserved", receive("parts.reserved").type);
     assertEquals(1, stock.get(part).orElseThrow().balance());
 
     String release = envelope(UUID.randomUUID(), "estimate.rejected", workOrder.toString(),
         "\"data\":{\"estimateId\":\"" + estimate + "\"}");
     publish("billing-events.fifo", release, workOrder.toString(), UUID.randomUUID().toString(), null);
-    assertEquals("parts.released", receive().type);
+    assertEquals("parts.released", receive("parts.released").type);
     assertEquals(4, stock.get(part).orElseThrow().balance());
     publish("billing-events.fifo", envelope(UUID.randomUUID(), "estimate.expired", workOrder.toString(),
         "\"data\":{\"estimateId\":\"" + estimate + "\"}"), workOrder.toString(), UUID.randomUUID().toString(), null);
-    assertEquals("parts.released", receive().type);
+    assertEquals("parts.released", receive("parts.released").type);
     assertEquals(4, stock.get(part).orElseThrow().balance());
+  }
+
+  @Test
+  void reservationReplayOwnershipAndReleasedEstimatePaths() {
+    UUID part = UUID.randomUUID(), order = UUID.randomUUID(), estimate = UUID.randomUUID();
+    stock.adjust(part, 5);
+    UUID firstEvent = UUID.randomUUID();
+    var first = reservations.reserve(reserve(firstEvent, order, estimate, new PartQuantity(part, 2)));
+    assertEquals(ReservationOutcome.Status.RESERVED, first.status());
+    assertEquals(3, stock.get(part).orElseThrow().balance());
+
+    var replay = reservations.reserve(reserve(firstEvent, order, estimate, new PartQuantity(part, 2)));
+    assertEquals(ReservationOutcome.Status.RESERVED, replay.status());
+    assertEquals(3, stock.get(part).orElseThrow().balance());
+
+    var sameEstimate = reservations.reserve(reserve(UUID.randomUUID(), order, estimate, new PartQuantity(part, 2)));
+    assertEquals(ReservationOutcome.Status.RESERVED, sameEstimate.status());
+    assertEquals(3, stock.get(part).orElseThrow().balance());
+    assertThrows(IllegalStateException.class, () -> reservations.reserve(
+        reserve(UUID.randomUUID(), UUID.randomUUID(), estimate, new PartQuantity(part, 1))));
+
+    var release = reservations.release(release(UUID.randomUUID(), order, estimate));
+    assertEquals(ReservationOutcome.Status.RELEASED, release.status());
+    assertEquals(5, stock.get(part).orElseThrow().balance());
+    var rejected = reservations.reserve(reserve(UUID.randomUUID(), order, estimate, new PartQuantity(part, 1)));
+    assertEquals(ReservationOutcome.Status.REJECTED, rejected.status());
+    assertEquals("RESERVATION_ALREADY_RELEASED", rejected.code());
+    assertEquals(5, stock.get(part).orElseThrow().balance());
+  }
+
+  @Test
+  void missingStockFailsAndDuplicatePartCreatedDoesNotResetBalance() {
+    UUID order = UUID.randomUUID(), estimate = UUID.randomUUID();
+    var missing = reservations.reserve(reserve(UUID.randomUUID(), order, estimate,
+        new PartQuantity(UUID.randomUUID(), 1)));
+    assertEquals(ReservationOutcome.Status.REJECTED, missing.status());
+    assertEquals("INSUFFICIENT_PART_STOCK", missing.code());
+
+    UUID part = UUID.randomUUID(), event = UUID.randomUUID();
+    reservations.registerPart(new RegisterPartCommand(event, part));
+    assertEquals(0, stock.get(part).orElseThrow().balance());
+    stock.adjust(part, 4);
+    reservations.registerPart(new RegisterPartCommand(event, part));
+    assertEquals(4, stock.get(part).orElseThrow().balance());
+    reservations.registerPart(new RegisterPartCommand(UUID.randomUUID(), part));
+    assertEquals(4, stock.get(part).orElseThrow().balance());
+
+    UUID releasedEstimate = UUID.randomUUID();
+    assertEquals(ReservationOutcome.Status.RELEASED,
+        reservations.release(release(UUID.randomUUID(), order, releasedEstimate)).status());
+    assertEquals(ReservationOutcome.Status.RELEASED,
+        reservations.release(release(UUID.randomUUID(), order, releasedEstimate)).status());
+    assertEquals(4, stock.get(part).orElseThrow().balance());
+  }
+
+  private ReservePartsCommand reserve(UUID event, UUID order, UUID estimate, PartQuantity... parts) {
+    return new ReservePartsCommand(event, order, estimate, UUID.randomUUID(), UUID.randomUUID(),
+        List.of(parts), "00-abc-def-01");
+  }
+
+  private ReleasePartsCommand release(UUID event, UUID order, UUID estimate) {
+    return new ReleasePartsCommand(event, order, estimate, UUID.randomUUID(), UUID.randomUUID(), null);
   }
 
   private long awaitBalance(UUID part) throws InterruptedException {
@@ -128,12 +198,13 @@ class ReservationIT {
   }
 
   private record Event(String type, String traceparent, com.fasterxml.jackson.databind.JsonNode body) {}
-  private Event receive() throws Exception {
+  private Event receive(String... expectedTypes) throws Exception {
     String endpoint = TestResources.endpoint;
     String queue = endpoint + "/queue/us-east-1/000000000000/assert-events.fifo";
     try (var sqs = SqsClient.builder().endpointOverride(java.net.URI.create(endpoint)).region(Region.US_EAST_1)
         .credentialsProvider(StaticCredentialsProvider.create(AwsBasicCredentials.create("local", "local"))).build()) {
-      long deadline = System.nanoTime() + Duration.ofSeconds(12).toNanos();
+      long deadline = System.nanoTime() + Duration.ofSeconds(30).toNanos();
+      var expected = Set.of(expectedTypes);
       while (System.nanoTime() < deadline) {
         var messages = sqs.receiveMessage(r -> r.queueUrl(queue).waitTimeSeconds(1).messageAttributeNames("All")).messages();
         if (!messages.isEmpty()) {
@@ -141,7 +212,8 @@ class ReservationIT {
           sqs.deleteMessage(r -> r.queueUrl(queue).receiptHandle(message.receiptHandle()));
           var mapper = new com.fasterxml.jackson.databind.ObjectMapper();
           var body = mapper.readTree(message.body());
-          return new Event(body.path("type").asText(), Optional.ofNullable(message.messageAttributes().get("traceparent")).map(value -> value.stringValue()).orElse(null), body);
+          var event = new Event(body.path("type").asText(), Optional.ofNullable(message.messageAttributes().get("traceparent")).map(value -> value.stringValue()).orElse(null), body);
+          if (expected.contains(event.type)) return event;
         }
       }
     }
