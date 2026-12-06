@@ -46,7 +46,7 @@ awslocal sqs set-queue-attributes --queue-url "$response_queue" --attributes "$r
 awslocal sns subscribe --topic-arn "$os_topic" --protocol sqs --notification-endpoint "$execution_queue_arn" \
   --attributes '{"RawMessageDelivery":"true","FilterPolicy":"{\"type\":[\"work-order.estimate-submission-requested\"]}"}' >/dev/null
 awslocal sns subscribe --topic-arn "$billing_topic" --protocol sqs --notification-endpoint "$execution_queue_arn" \
-  --attributes '{"RawMessageDelivery":"true","FilterPolicy":"{\"type\":[\"part.created\",\"estimate.rejected\",\"estimate.expired\"]}"}' >/dev/null
+  --attributes '{"RawMessageDelivery":"true","FilterPolicy":"{\"type\":[\"part.created\",\"estimate.approved\",\"estimate.rejected\",\"estimate.expired\"]}"}' >/dev/null
 awslocal sns subscribe --topic-arn "$execution_topic" --protocol sqs --notification-endpoint "$response_queue_arn" \
-  --attributes '{"RawMessageDelivery":"true","FilterPolicy":"{\"type\":[\"parts.reserved\",\"parts.reservation-failed\",\"parts.released\"]}"}' >/dev/null
+  --attributes '{"RawMessageDelivery":"true","FilterPolicy":"{\"type\":[\"parts.reserved\",\"parts.reservation-failed\",\"parts.released\",\"execution.enqueued\"]}"}' >/dev/null
 touch /tmp/execution-localstack-ready

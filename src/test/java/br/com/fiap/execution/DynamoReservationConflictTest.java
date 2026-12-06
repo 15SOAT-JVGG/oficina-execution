@@ -61,7 +61,7 @@ class DynamoReservationConflictTest {
     var adapter = adapter(db);
 
     var result = adapter.release(new ReleasePartsCommand(UUID.randomUUID(), order, estimate, UUID.randomUUID(),
-        UUID.randomUUID(), null));
+        UUID.randomUUID(), "estimate.rejected", "CUSTOMER_REJECTION", null));
 
     assertEquals(ReservationOutcome.Status.RELEASED, result.status());
     assertEquals(2, transactionCalls.get());

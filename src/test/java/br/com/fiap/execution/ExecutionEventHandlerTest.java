@@ -9,6 +9,7 @@ import br.com.fiap.execution.application.command.ReleasePartsCommand;
 import br.com.fiap.execution.application.command.ReservationOutcome;
 import br.com.fiap.execution.application.command.ReservePartsCommand;
 import br.com.fiap.execution.application.command.RegisterPartCommand;
+import br.com.fiap.execution.application.command.EnqueueExecutionCommand;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.util.UUID;
 import org.junit.jupiter.api.Test;
@@ -43,6 +44,7 @@ class ExecutionEventHandlerTest {
 
   private static class NoopPort implements ReservationPort {
     @Override public ReservationOutcome reserve(ReservePartsCommand command) { throw new AssertionError("Unexpected reserve"); }
+    @Override public ReservationOutcome enqueue(EnqueueExecutionCommand command) { throw new AssertionError("Unexpected enqueue"); }
     @Override public ReservationOutcome release(ReleasePartsCommand command) { throw new AssertionError("Unexpected release"); }
     @Override public void registerPart(RegisterPartCommand command) { throw new AssertionError("Unexpected register"); }
   }
