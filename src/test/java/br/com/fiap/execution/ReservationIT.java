@@ -14,6 +14,7 @@ import io.quarkus.test.common.QuarkusTestResource;
 import io.quarkus.test.junit.QuarkusTest;
 import jakarta.inject.Inject;
 import java.time.Duration;
+import java.math.BigDecimal;
 import java.util.*;
 import java.util.concurrent.*;
 import org.junit.jupiter.api.Test;
@@ -241,6 +242,53 @@ class ReservationIT {
   }
 
   @Test
+  void queueKeepsEnqueueAgeWhileLaborCanBeRepeatedAndCompletionPublishesOnce() {
+    UUID order = UUID.randomUUID(), estimate = UUID.randomUUID();
+    var approved = new EnqueueExecutionCommand(UUID.randomUUID(), order, estimate,
+        UUID.randomUUID(), UUID.randomUUID(), "00-abc-def-01");
+    reservations.reserve(reserve(UUID.randomUUID(), order, estimate));
+    reservations.enqueue(approved);
+    var enqueuedEvent = outboxEventsCausedBy(approved.eventId()).stream()
+        .filter(event -> "execution.enqueued".equals(event.path("type").asText())).findFirst().orElseThrow();
+    var initialQueue = reservations.queue();
+    assertTrue(initialQueue.stream().anyMatch(row -> row.workOrderId().equals(order)));
+    String enqueuedAt = initialQueue.stream().filter(row -> row.workOrderId().equals(order)).findFirst().orElseThrow().enqueuedAt();
+
+    var labor = new br.com.fiap.execution.application.ReservationPort.LaborEntry("Troca", new BigDecimal("25.50"), UUID.randomUUID());
+    reservations.registerLabor(order, labor);
+    reservations.registerLabor(order, labor);
+    var afterLabor = reservations.queue().stream().filter(row -> row.workOrderId().equals(order)).findFirst().orElseThrow();
+    assertEquals(enqueuedAt, afterLabor.enqueuedAt());
+    assertEquals(2, afterLabor.labor().size());
+
+    var completed = reservations.complete(order, new BigDecimal("51.00"));
+    assertEquals("COMPLETED", completed.status());
+    var event = outboxEventsFor(estimate, "execution.completed").getFirst();
+    assertEquals(enqueuedEvent.path("eventId").asText(), event.path("causationId").asText());
+    assertEquals(estimate.toString(), event.path("data").path("estimateId").asText());
+    assertEquals(0, new BigDecimal("51.00").compareTo(event.path("data").path("finalAmount").decimalValue()));
+    assertEquals("COMPLETED", reservations.complete(order, new BigDecimal("51.00")).status());
+    assertEquals(ReservationOutcome.Status.ENQUEUED, reservations.enqueue(approved).status());
+    assertEquals(1, outboxEventsFor(estimate, "execution.completed").size());
+  }
+
+  @Test
+  void completionWithoutFinalAmountOmitsItAndInvalidAmountIsRejected() {
+    UUID order = UUID.randomUUID(), estimate = UUID.randomUUID();
+    reservations.reserve(reserve(UUID.randomUUID(), order, estimate));
+    reservations.enqueue(new EnqueueExecutionCommand(UUID.randomUUID(), order, estimate,
+        UUID.randomUUID(), UUID.randomUUID(), null));
+    var service = new br.com.fiap.execution.application.ReservationService(reservations);
+    assertThrows(IllegalArgumentException.class, () -> service.complete(order, BigDecimal.ZERO));
+    assertEquals("ENQUEUED", reservations.queue().stream().filter(row -> row.workOrderId().equals(order))
+        .findFirst().orElseThrow().status());
+    service.complete(order, null);
+    var event = outboxEventsFor(estimate, "execution.completed").getFirst();
+    assertFalse(event.path("data").has("finalAmount"));
+    assertEquals(1, outboxEventsFor(estimate, "execution.completed").size());
+  }
+
+  @Test
   void concurrentRedeliveryOfSameEventChangesStockOnlyOnce() throws Exception {
     UUID part = UUID.randomUUID(), order = UUID.randomUUID(), estimate = UUID.randomUUID();
     stock.adjust(part, 4);
@@ -279,6 +327,16 @@ class ReservationIT {
             throw new IllegalStateException(exception);
           }
         }).toList();
+  }
+
+  private List<com.fasterxml.jackson.databind.JsonNode> outboxEventsFor(UUID estimateId, String type) {
+    return db.scan(r -> r.tableName("execution-test-outbox").consistentRead(true)
+        .filterExpression("eventType = :type")
+        .expressionAttributeValues(Map.of(":type", AttributeValue.fromS(type))))
+        .items().stream().map(item -> {
+          try { return new com.fasterxml.jackson.databind.ObjectMapper().readTree(item.get("payload").s()); }
+          catch (java.io.IOException exception) { throw new IllegalStateException(exception); }
+        }).filter(event -> estimateId.toString().equals(event.path("data").path("estimateId").asText())).toList();
   }
 
   private ReservePartsCommand reserve(UUID event, UUID order, UUID estimate, PartQuantity... parts) {

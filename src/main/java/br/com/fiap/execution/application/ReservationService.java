@@ -7,6 +7,9 @@ import br.com.fiap.execution.application.command.RegisterPartCommand;
 import br.com.fiap.execution.application.command.EnqueueExecutionCommand;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
+import java.math.BigDecimal;
+import java.util.List;
+import java.util.UUID;
 
 @ApplicationScoped
 public class ReservationService {
@@ -31,5 +34,20 @@ public class ReservationService {
 
   public void registerPart(RegisterPartCommand command) {
     port.registerPart(command);
+  }
+
+  public List<ReservationPort.ExecutionSummary> queue() {
+    return port.queue();
+  }
+
+  public ReservationPort.ExecutionSummary registerLabor(UUID workOrderId, ReservationPort.LaborEntry labor) {
+    return port.registerLabor(workOrderId, labor);
+  }
+
+  public ReservationPort.ExecutionSummary complete(UUID workOrderId, BigDecimal finalAmount) {
+    if (finalAmount != null && finalAmount.signum() <= 0) {
+      throw new IllegalArgumentException("Final amount must be greater than zero");
+    }
+    return port.complete(workOrderId, finalAmount);
   }
 }

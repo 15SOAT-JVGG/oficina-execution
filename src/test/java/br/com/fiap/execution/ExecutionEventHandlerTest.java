@@ -12,6 +12,8 @@ import br.com.fiap.execution.application.command.RegisterPartCommand;
 import br.com.fiap.execution.application.command.EnqueueExecutionCommand;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.util.UUID;
+import java.math.BigDecimal;
+import java.util.List;
 import org.junit.jupiter.api.Test;
 
 class ExecutionEventHandlerTest {
@@ -47,5 +49,8 @@ class ExecutionEventHandlerTest {
     @Override public ReservationOutcome enqueue(EnqueueExecutionCommand command) { throw new AssertionError("Unexpected enqueue"); }
     @Override public ReservationOutcome release(ReleasePartsCommand command) { throw new AssertionError("Unexpected release"); }
     @Override public void registerPart(RegisterPartCommand command) { throw new AssertionError("Unexpected register"); }
+    @Override public List<ExecutionSummary> queue() { throw new AssertionError("Unexpected queue"); }
+    @Override public ExecutionSummary registerLabor(UUID workOrderId, LaborEntry labor) { throw new AssertionError("Unexpected labor"); }
+    @Override public ExecutionSummary complete(UUID workOrderId, BigDecimal finalAmount) { throw new AssertionError("Unexpected complete"); }
   }
 }

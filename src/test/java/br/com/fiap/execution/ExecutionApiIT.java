@@ -1,0 +1,61 @@
+package br.com.fiap.execution;
+
+import static io.restassured.RestAssured.given;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+
+import br.com.fiap.execution.adapter.out.DynamoReservationAdapter;
+import br.com.fiap.execution.application.command.EnqueueExecutionCommand;
+import br.com.fiap.execution.application.command.ReservePartsCommand;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import io.quarkus.test.common.QuarkusTestResource;
+import io.quarkus.test.junit.QuarkusTest;
+import io.smallrye.jwt.build.Jwt;
+import jakarta.inject.Inject;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import org.junit.jupiter.api.Test;
+import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
+import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
+
+@QuarkusTest
+@QuarkusTestResource(TestResources.class)
+class ExecutionApiIT {
+  @Inject DynamoReservationAdapter reservations;
+  @Inject DynamoDbClient db;
+
+  @Test
+  void authenticatedQueueLaborAndCloseUseExecutionAndPublishOnce() {
+    UUID workOrder = UUID.randomUUID();
+    UUID estimate = UUID.randomUUID();
+    UUID approvalEvent = UUID.randomUUID();
+    var reserve = new ReservePartsCommand(UUID.randomUUID(), workOrder, estimate, UUID.randomUUID(),
+        UUID.randomUUID(), java.util.List.of(), null);
+    reservations.reserve(reserve);
+    reservations.enqueue(new EnqueueExecutionCommand(approvalEvent, workOrder, estimate, UUID.randomUUID(),
+        UUID.randomUUID(), null));
+    String token = Jwt.issuer("oficina-api").upn("mechanic").groups(Set.of("MECHANIC"))
+        .sign(TestResources.privateKey);
+
+    given().get("/execution/queue").then().statusCode(401);
+    given().auth().oauth2(token).get("/execution/queue").then().statusCode(200)
+        .body("find { it.workOrderId == '%s' }.status".formatted(workOrder), org.hamcrest.Matchers.equalTo("ENQUEUED"));
+    given().auth().oauth2(token).contentType("application/json").body(Map.of("description", "Reparo", "price", 25.5))
+        .post("/execution/work-orders/" + workOrder + "/services").then().statusCode(200).body("labor.size()", org.hamcrest.Matchers.equalTo(1));
+    given().auth().oauth2(token).contentType("application/json").body(Map.of("finalValue", 0))
+        .patch("/execution/work-orders/" + workOrder + "/close").then().statusCode(400);
+    given().auth().oauth2(token).contentType("application/json").body(Map.of("finalValue", 125.50))
+        .patch("/execution/work-orders/" + workOrder + "/close").then().statusCode(200).body("status", org.hamcrest.Matchers.equalTo("COMPLETED"));
+    given().auth().oauth2(token).contentType("application/json").body(Map.of())
+        .patch("/execution/work-orders/" + workOrder + "/close").then().statusCode(200);
+
+    long count = db.scan(r -> r.tableName("execution-test-outbox").consistentRead(true)
+        .filterExpression("eventType = :type")
+        .expressionAttributeValues(Map.of(":type", AttributeValue.fromS("execution.completed"))))
+        .items().stream().filter(item -> {
+          try { return new ObjectMapper().readTree(item.get("payload").s()).path("workOrderId").asText().equals(workOrder.toString()); }
+          catch (Exception e) { throw new IllegalStateException(e); }
+        }).count();
+    assertEquals(1, count);
+  }
+}
