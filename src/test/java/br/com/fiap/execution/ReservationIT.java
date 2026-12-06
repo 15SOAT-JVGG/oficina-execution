@@ -32,9 +32,11 @@ import software.amazon.awssdk.services.sqs.model.Message;
 class ReservationIT {
   @Inject DynamoStockAdapter stock;
   @Inject DynamoReservationAdapter reservations;
+  private final ConcurrentLinkedQueue<Event> unmatchedResponses = new ConcurrentLinkedQueue<>();
 
   @BeforeEach
   void clearResponseQueue() throws Exception {
+    unmatchedResponses.clear();
     String endpoint = TestResources.endpoint;
     try (var sqs = SqsClient.builder().endpointOverride(java.net.URI.create(endpoint)).region(Region.US_EAST_1)
         .credentialsProvider(StaticCredentialsProvider.create(AwsBasicCredentials.create("local", "local"))).build()) {
@@ -234,6 +236,9 @@ class ReservationIT {
   }
 
   private Event receive(java.util.function.Predicate<Event> matches) throws Exception {
+    for (Event event : unmatchedResponses) {
+      if (matches.test(event) && unmatchedResponses.remove(event)) return event;
+    }
     String endpoint = TestResources.endpoint;
     String queue = endpoint + "/queue/us-east-1/000000000000/assert-events.fifo";
     try (var sqs = SqsClient.builder().endpointOverride(java.net.URI.create(endpoint)).region(Region.US_EAST_1)
@@ -248,6 +253,7 @@ class ReservationIT {
           var body = mapper.readTree(message.body());
           var event = new Event(body.path("type").asText(), Optional.ofNullable(message.messageAttributes().get("traceparent")).map(value -> value.stringValue()).orElse(null), body);
           if (matches.test(event)) return event;
+          unmatchedResponses.add(event);
         }
       }
     }
