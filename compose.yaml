@@ -2,14 +2,14 @@ services:
   localstack:
     image: localstack/localstack:3.8
     environment:
-      SERVICES: dynamodb
+      SERVICES: dynamodb,sns,sqs
       PERSISTENCE: "1"
     ports: ["4566:4566"]
     volumes:
       - localstack-data:/var/lib/localstack
       - ./infra/localstack-init.sh:/etc/localstack/init/ready.d/init.sh:ro
     healthcheck:
-      test: ["CMD-SHELL", "awslocal dynamodb describe-table --table-name oficina-execution-stock-homolog >/dev/null 2>&1"]
+      test: ["CMD-SHELL", "test -f /tmp/execution-localstack-ready"]
       interval: 5s
       timeout: 5s
       retries: 30
@@ -22,6 +22,14 @@ services:
       AWS_SECRET_ACCESS_KEY: local
       AWS_REGION: us-east-1
       DYNAMODB_ENDPOINT: http://localstack:4566
+      DYNAMODB_TABLE: oficina-execution-stock-homolog
+      DYNAMODB_RESERVATIONS_TABLE: oficina-execution-reservations
+      DYNAMODB_INBOX_TABLE: oficina-execution-inbox
+      DYNAMODB_OUTBOX_TABLE: oficina-execution-outbox
+      EXECUTION_EVENTS_SQS_QUEUE_URL: http://localstack:4566/queue/us-east-1/000000000000/execution-events.fifo
+      EXECUTION_EVENTS_SQS_ENDPOINT: http://localstack:4566
+      EXECUTION_EVENTS_SNS_TOPIC_ARN: arn:aws:sns:us-east-1:000000000000:execution-events.fifo
+      EXECUTION_EVENTS_SNS_ENDPOINT: http://localstack:4566
       JWT_PUBLIC_KEY_LOCATION: file:/run/secrets/publicKey.pem
     volumes:
       - ./.local-jwt/publicKey.pem:/run/secrets/publicKey.pem:ro

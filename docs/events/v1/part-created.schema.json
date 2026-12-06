@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "part.created v1",
+  "type": "object",
+  "required": ["eventId", "type", "version", "sagaId", "correlationId", "data"],
+  "properties": {
+    "eventId": {"type": "string", "format": "uuid"},
+    "type": {"const": "part.created"},
+    "version": {"const": 1},
+    "sagaId": {"type": "string", "format": "uuid"},
+    "correlationId": {"type": "string", "format": "uuid"},
+    "workOrderId": {"type": ["string", "null"], "format": "uuid"},
+    "occurredAt": {"type": "string", "format": "date-time"},
+    "data": {"type": "object", "required": ["partId"], "properties": {"partId": {"type": "string", "format": "uuid"}}}
+  }
+}

@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "work-order.estimate-submission-requested v1",
+  "type": "object",
+  "required": ["eventId", "type", "version", "sagaId", "correlationId", "workOrderId", "data"],
+  "properties": {
+    "eventId": {"type": "string", "format": "uuid"},
+    "type": {"const": "work-order.estimate-submission-requested"},
+    "version": {"const": 1},
+    "sagaId": {"type": "string", "format": "uuid"},
+    "correlationId": {"type": "string", "format": "uuid"},
+    "workOrderId": {"type": "string", "format": "uuid"},
+    "occurredAt": {"type": "string", "format": "date-time"},
+    "data": {"type": "object", "required": ["estimateId", "parts"], "properties": {
+      "estimateId": {"type": "string", "format": "uuid"},
+      "parts": {"type": "array", "items": {"type": "object", "required": ["partId", "quantity"], "properties": {
+        "partId": {"type": "string", "format": "uuid"}, "quantity": {"type": "integer", "minimum": 1}
+      }}}
+    }}
+  }
+}

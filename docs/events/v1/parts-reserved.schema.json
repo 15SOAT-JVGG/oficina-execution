@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "parts.reserved | parts.reservation-failed | parts.released v1",
+  "type": "object",
+  "required": ["eventId", "type", "version", "sagaId", "correlationId", "causationId", "workOrderId", "data"],
+  "properties": {
+    "eventId": {"type": "string", "format": "uuid"},
+    "type": {"enum": ["parts.reserved", "parts.reservation-failed", "parts.released"]},
+    "version": {"const": 1},
+    "sagaId": {"type": "string", "format": "uuid"},
+    "correlationId": {"type": "string", "format": "uuid"},
+    "causationId": {"type": "string", "format": "uuid"},
+    "workOrderId": {"type": "string", "format": "uuid"},
+    "occurredAt": {"type": "string", "format": "date-time"},
+    "data": {"type": "object", "required": ["estimateId", "reservationId"], "properties": {
+      "estimateId": {"type": "string", "format": "uuid"},
+      "reservationId": {"type": "string", "format": "uuid"},
+      "code": {"type": "string"}, "message": {"type": "string"}
+    }}
+  }
+}
