@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "parts.released after customer rejection v1",
+  "title": "parts.released after customer rejection or estimate expiration v1",
   "type": "object",
   "properties": {
     "eventId": {"type": "string", "format": "uuid"},
@@ -14,7 +14,7 @@
     "data": {"type": "object", "properties": {
       "estimateId": {"type": "string", "format": "uuid"},
       "reservationId": {"type": "string", "format": "uuid"},
-      "reason": {"const": "CUSTOMER_REJECTION"}
+      "reason": {"enum": ["CUSTOMER_REJECTION", "ESTIMATE_EXPIRED"]}
     }, "required": ["estimateId", "reservationId", "reason"], "additionalProperties": false}
   },
   "required": ["eventId", "type", "version", "sagaId", "correlationId", "causationId", "workOrderId", "occurredAt", "data"],
