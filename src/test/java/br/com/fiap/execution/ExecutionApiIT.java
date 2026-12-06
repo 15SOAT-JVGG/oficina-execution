@@ -42,6 +42,12 @@ class ExecutionApiIT {
         .body("find { it.workOrderId == '%s' }.status".formatted(workOrder), org.hamcrest.Matchers.equalTo("ENQUEUED"));
     given().auth().oauth2(token).contentType("application/json").body(Map.of("description", "Reparo", "price", 25.5))
         .post("/execution/work-orders/" + workOrder + "/services").then().statusCode(200).body("labor.size()", org.hamcrest.Matchers.equalTo(1));
+    UUID serviceItemId = UUID.randomUUID();
+    given().auth().oauth2(token).contentType("application/json")
+        .body(Map.of("description", "Alinhamento", "price", 15.0, "serviceItemId", serviceItemId))
+        .post("/execution/work-orders/" + workOrder + "/services").then().statusCode(200)
+        .body("labor.size()", org.hamcrest.Matchers.equalTo(2))
+        .body("labor[1].serviceItemId", org.hamcrest.Matchers.equalTo(serviceItemId.toString()));
     given().auth().oauth2(token).contentType("application/json").body(Map.of("finalValue", 0))
         .patch("/execution/work-orders/" + workOrder + "/close").then().statusCode(400);
     given().auth().oauth2(token).contentType("application/json").body(Map.of("finalValue", 125.50))
