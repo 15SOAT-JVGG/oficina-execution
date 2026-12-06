@@ -4,6 +4,7 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import br.com.fiap.execution.adapter.out.DynamoStockAdapter;
 import br.com.fiap.execution.adapter.out.DynamoReservationAdapter;
+import br.com.fiap.execution.application.command.EnqueueExecutionCommand;
 import br.com.fiap.execution.application.command.RegisterPartCommand;
 import br.com.fiap.execution.application.command.ReleasePartsCommand;
 import br.com.fiap.execution.application.command.ReservationOutcome;
@@ -32,6 +33,7 @@ import software.amazon.awssdk.services.sqs.model.Message;
 class ReservationIT {
   @Inject DynamoStockAdapter stock;
   @Inject DynamoReservationAdapter reservations;
+  @Inject DynamoDbClient db;
   private final ConcurrentLinkedQueue<Event> unmatchedResponses = new ConcurrentLinkedQueue<>();
 
   @BeforeEach
@@ -103,15 +105,86 @@ class ReservationIT {
     assertEquals("parts.reserved", receiveFor(workOrder, estimate, "parts.reserved").type);
     assertEquals(1, stock.get(part).orElseThrow().balance());
 
-    String release = envelope(UUID.randomUUID(), "estimate.rejected", workOrder.toString(),
+    UUID rejectionId = UUID.randomUUID();
+    String release = envelope(rejectionId, "estimate.rejected", workOrder.toString(),
         "\"data\":{\"estimateId\":\"" + estimate + "\"}");
     publish("billing-events.fifo", release, workOrder.toString(), UUID.randomUUID().toString(), null);
-    assertEquals("parts.released", receiveFor(workOrder, estimate, "parts.released").type);
+    var released = receiveFor(workOrder, estimate, "parts.released");
+    assertEquals("CUSTOMER_REJECTION", released.body.path("data").path("reason").asText());
     assertEquals(4, stock.get(part).orElseThrow().balance());
     publish("billing-events.fifo", envelope(UUID.randomUUID(), "estimate.expired", workOrder.toString(),
         "\"data\":{\"estimateId\":\"" + estimate + "\"}"), workOrder.toString(), UUID.randomUUID().toString(), null);
     assertEquals("parts.released", receiveFor(workOrder, estimate, "parts.released").type);
     assertEquals(4, stock.get(part).orElseThrow().balance());
+  }
+
+  @Test
+  void approvalEnqueuesReservedEstimateOnceAndPreservesDecisionContext() throws Exception {
+    UUID part = UUID.randomUUID(), workOrder = UUID.randomUUID(), estimate = UUID.randomUUID();
+    stock.adjust(part, 4);
+    var reservation = reserve(UUID.randomUUID(), workOrder, estimate, new PartQuantity(part, 3));
+    assertEquals(ReservationOutcome.Status.RESERVED, reservations.reserve(reservation).status());
+
+    UUID decisionEvent = UUID.randomUUID();
+    String traceparent = "00-11111111111111111111111111111111-2222222222222222-01";
+    String approval = envelope(decisionEvent, "estimate.approved", workOrder.toString(),
+        "\"data\":{\"estimateId\":\"" + estimate + "\"}");
+    publish("billing-events.fifo", approval, workOrder.toString(), decisionEvent.toString(), traceparent);
+
+    var enqueued = receiveFor(workOrder, estimate, "execution.enqueued");
+    assertEquals(decisionEvent.toString(), enqueued.body.path("causationId").asText());
+    assertEquals(estimate.toString(), enqueued.body.path("data").path("reservationId").asText());
+    assertEquals(estimate.toString(), enqueued.body.path("data").path("estimateId").asText());
+    assertEquals(traceparent, enqueued.traceparent);
+    assertEquals(1, stock.get(part).orElseThrow().balance());
+    assertEquals("ENQUEUED", db.getItem(r -> r.tableName("execution-test-reservations")
+        .key(Map.of("reservationId", AttributeValue.fromS(estimate.toString()))).consistentRead(true))
+        .item().get("status").s());
+
+    var duplicate = new EnqueueExecutionCommand(decisionEvent, workOrder, estimate,
+        UUID.fromString(enqueued.body.path("sagaId").asText()),
+        UUID.fromString(enqueued.body.path("correlationId").asText()), traceparent);
+    assertEquals(ReservationOutcome.Status.ENQUEUED, reservations.enqueue(duplicate).status());
+    assertEquals(1, stock.get(part).orElseThrow().balance());
+    assertEquals(1, db.scan(r -> r.tableName("execution-test-outbox")
+        .filterExpression("contains(payload, :causation)")
+        .expressionAttributeValues(Map.of(":causation", AttributeValue.fromS(decisionEvent.toString()))))
+        .items().size());
+  }
+
+  @Test
+  void approvalWithoutReservationFailsWithoutInboxOrOutbox() {
+    UUID decisionEvent = UUID.randomUUID(), workOrder = UUID.randomUUID(), estimate = UUID.randomUUID();
+    var command = new EnqueueExecutionCommand(decisionEvent, workOrder, estimate,
+        UUID.randomUUID(), UUID.randomUUID(), null);
+
+    assertThrows(IllegalStateException.class, () -> reservations.enqueue(command));
+    assertTrue(db.getItem(r -> r.tableName("execution-test-execution-inbox")
+        .key(Map.of("eventId", AttributeValue.fromS(decisionEvent.toString()))).consistentRead(true))
+        .item().isEmpty());
+    assertTrue(db.scan(r -> r.tableName("execution-test-outbox")
+        .filterExpression("contains(payload, :causation)")
+        .expressionAttributeValues(Map.of(":causation", AttributeValue.fromS(decisionEvent.toString()))))
+        .items().isEmpty());
+  }
+
+  @Test
+  void rejectionAfterEnqueueCannotReleaseStock() {
+    UUID part = UUID.randomUUID(), workOrder = UUID.randomUUID(), estimate = UUID.randomUUID();
+    stock.adjust(part, 4);
+    assertEquals(ReservationOutcome.Status.RESERVED,
+        reservations.reserve(reserve(UUID.randomUUID(), workOrder, estimate, new PartQuantity(part, 3))).status());
+    assertEquals(ReservationOutcome.Status.ENQUEUED,
+        reservations.enqueue(new EnqueueExecutionCommand(UUID.randomUUID(), workOrder, estimate,
+            UUID.randomUUID(), UUID.randomUUID(), null)).status());
+
+    var rejection = release(UUID.randomUUID(), workOrder, estimate);
+    assertThrows(software.amazon.awssdk.services.dynamodb.model.TransactionCanceledException.class,
+        () -> reservations.release(rejection));
+    assertEquals(1, stock.get(part).orElseThrow().balance());
+    assertEquals("ENQUEUED", db.getItem(r -> r.tableName("execution-test-reservations")
+        .key(Map.of("reservationId", AttributeValue.fromS(estimate.toString()))).consistentRead(true))
+        .item().get("status").s());
   }
 
   @Test
@@ -188,6 +261,24 @@ class ReservationIT {
     assertEquals(ReservationOutcome.Status.RELEASED, reservations.release(release).status());
     assertEquals(ReservationOutcome.Status.RELEASED, reservations.release(release).status());
     assertEquals(4, stock.get(part).orElseThrow().balance());
+    assertEquals(1, outboxEventsCausedBy(releaseEvent).stream()
+        .filter(outboxEvent -> "parts.released".equals(outboxEvent.path("type").asText())).count());
+    assertTrue(outboxEventsCausedBy(releaseEvent).stream()
+        .filter(outboxEvent -> "parts.released".equals(outboxEvent.path("type").asText()))
+        .allMatch(outboxEvent -> "CUSTOMER_REJECTION".equals(outboxEvent.path("data").path("reason").asText())));
+  }
+
+  private List<com.fasterxml.jackson.databind.JsonNode> outboxEventsCausedBy(UUID causationId) {
+    return db.scan(r -> r.tableName("execution-test-outbox").consistentRead(true)
+        .filterExpression("contains(payload, :causation)")
+        .expressionAttributeValues(Map.of(":causation", AttributeValue.fromS(causationId.toString()))))
+        .items().stream().map(item -> {
+          try {
+            return new com.fasterxml.jackson.databind.ObjectMapper().readTree(item.get("payload").s());
+          } catch (java.io.IOException exception) {
+            throw new IllegalStateException(exception);
+          }
+        }).toList();
   }
 
   private ReservePartsCommand reserve(UUID event, UUID order, UUID estimate, PartQuantity... parts) {
@@ -196,7 +287,8 @@ class ReservationIT {
   }
 
   private ReleasePartsCommand release(UUID event, UUID order, UUID estimate) {
-    return new ReleasePartsCommand(event, order, estimate, UUID.randomUUID(), UUID.randomUUID(), null);
+    return new ReleasePartsCommand(event, order, estimate, UUID.randomUUID(), UUID.randomUUID(),
+        "estimate.rejected", "CUSTOMER_REJECTION", null);
   }
 
   private long awaitBalance(UUID part) throws InterruptedException {

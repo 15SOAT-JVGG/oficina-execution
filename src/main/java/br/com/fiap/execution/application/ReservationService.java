@@ -4,6 +4,7 @@ import br.com.fiap.execution.application.command.ReleasePartsCommand;
 import br.com.fiap.execution.application.command.ReservationOutcome;
 import br.com.fiap.execution.application.command.ReservePartsCommand;
 import br.com.fiap.execution.application.command.RegisterPartCommand;
+import br.com.fiap.execution.application.command.EnqueueExecutionCommand;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 
@@ -18,6 +19,10 @@ public class ReservationService {
 
   public ReservationOutcome reserve(ReservePartsCommand command) {
     return port.reserve(command);
+  }
+
+  public ReservationOutcome enqueue(EnqueueExecutionCommand command) {
+    return port.enqueue(command);
   }
 
   public ReservationOutcome release(ReleasePartsCommand command) {

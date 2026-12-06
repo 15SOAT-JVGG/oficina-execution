@@ -105,9 +105,9 @@ public class TestResources implements QuarkusTestResourceLifecycleManager {
       subscribe(sns, sqs, osTopic, executionQueue,
           "{\"type\":[\"work-order.estimate-submission-requested\"]}");
       subscribe(sns, sqs, billingTopic, executionQueue,
-          "{\"type\":[\"part.created\",\"estimate.rejected\",\"estimate.expired\"]}");
+          "{\"type\":[\"part.created\",\"estimate.approved\",\"estimate.rejected\",\"estimate.expired\"]}");
       subscribe(sns, sqs, executionTopic, responseQueue,
-          "{\"type\":[\"parts.reserved\",\"parts.reservation-failed\",\"parts.released\"]}");
+          "{\"type\":[\"parts.reserved\",\"parts.reservation-failed\",\"parts.released\",\"execution.enqueued\"]}");
     }
   }
 

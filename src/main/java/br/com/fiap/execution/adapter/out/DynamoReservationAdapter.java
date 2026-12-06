@@ -1,6 +1,7 @@
 package br.com.fiap.execution.adapter.out;
 
 import br.com.fiap.execution.application.ReservationPort;
+import br.com.fiap.execution.application.command.EnqueueExecutionCommand;
 import br.com.fiap.execution.application.command.ReleasePartsCommand;
 import br.com.fiap.execution.application.command.RegisterPartCommand;
 import br.com.fiap.execution.application.command.ReservationOutcome;
@@ -112,6 +113,56 @@ public class DynamoReservationAdapter implements ReservationPort {
   }
 
   @Override
+  public ReservationOutcome enqueue(EnqueueExecutionCommand command) {
+    if (processed(command.eventId())) {
+      return findOutcome(command.estimateId(), command.workOrderId());
+    }
+    var existing = getReservation(command.estimateId());
+    if (existing == null) {
+      throw new IllegalStateException("Cannot enqueue execution without a reservation");
+    }
+    verifyOwner(existing, command.workOrderId());
+    String status = value(existing, "status");
+    if ("ENQUEUED".equals(status)) {
+      recordInbox(command.eventId(), command.workOrderId(), "estimate.approved");
+      return outcome(command.estimateId(), command.workOrderId(), ReservationOutcome.Status.ENQUEUED, null, null);
+    }
+    if (!"RESERVED".equals(status)) {
+      throw new IllegalStateException("Cannot enqueue execution from reservation status " + status);
+    }
+
+    var enqueued = outcome(command.estimateId(), command.workOrderId(), ReservationOutcome.Status.ENQUEUED, null, null);
+    try {
+      db.transactWriteItems(r -> r.transactItems(
+          TransactWriteItem.builder().update(Update.builder().tableName(reservationTable)
+              .key(reservationKey(command.estimateId()))
+              .updateExpression("SET #status = :enqueued, updatedAt = :updatedAt")
+              .conditionExpression("#status = :reserved")
+              .expressionAttributeNames(Map.of("#status", "status"))
+              .expressionAttributeValues(Map.of(":enqueued", string("ENQUEUED"), ":reserved", string("RESERVED"),
+                  ":updatedAt", string(Instant.now().toString())))
+              .build()).build(),
+          inboxPut(command.eventId(), command.workOrderId(), "estimate.approved"),
+          outboxPut(command.workOrderId(), command.estimateId(), command.eventId(), command.sagaId(),
+              command.correlationId(), command.traceparent(), enqueued)));
+      return enqueued;
+    } catch (TransactionCanceledException exception) {
+      if (processed(command.eventId())) {
+        return findOutcome(command.estimateId(), command.workOrderId());
+      }
+      existing = getReservation(command.estimateId());
+      if (existing != null) {
+        verifyOwner(existing, command.workOrderId());
+        if ("ENQUEUED".equals(value(existing, "status"))) {
+          recordInbox(command.eventId(), command.workOrderId(), "estimate.approved");
+          return enqueued;
+        }
+      }
+      throw exception;
+    }
+  }
+
+  @Override
   public ReservationOutcome release(ReleasePartsCommand command) {
     if (processed(command.eventId())) {
       return findOutcome(command.estimateId(), command.workOrderId());
@@ -147,9 +198,9 @@ public class DynamoReservationAdapter implements ReservationPort {
           .expressionAttributeValues(Map.of(":released", string("RELEASED"), ":reserved", string("RESERVED")))
           .build()).build());
     }
-    request.add(inboxPut(command.eventId(), command.workOrderId(), "estimate.release-requested"));
+    request.add(inboxPut(command.eventId(), command.workOrderId(), command.eventType()));
     request.add(outboxPut(command.workOrderId(), command.estimateId(), command.eventId(), command.sagaId(),
-        command.correlationId(), command.traceparent(), released));
+        command.correlationId(), command.traceparent(), released, command.reason()));
     try {
       db.transactWriteItems(r -> r.transactItems(request));
       return released;
@@ -169,9 +220,9 @@ public class DynamoReservationAdapter implements ReservationPort {
     var result = outcome(command.estimateId(), command.workOrderId(), ReservationOutcome.Status.RELEASED, null, null);
     try {
       db.transactWriteItems(r -> r.transactItems(
-          inboxPut(command.eventId(), command.workOrderId(), "estimate.release-requested"),
+          inboxPut(command.eventId(), command.workOrderId(), command.eventType()),
           outboxPut(command.workOrderId(), command.estimateId(), command.eventId(), command.sagaId(),
-              command.correlationId(), command.traceparent(), result)));
+              command.correlationId(), command.traceparent(), result, command.reason())));
     } catch (TransactionCanceledException exception) {
       if (!processed(command.eventId())) throw exception;
     }
@@ -236,8 +287,12 @@ public class DynamoReservationAdapter implements ReservationPort {
 
   private ReservationOutcome findOutcome(UUID estimateId, UUID workOrderId) {
     var item = getReservation(estimateId);
-    if (item != null && "RELEASED".equals(value(item, "status"))) {
-      return outcome(estimateId, workOrderId, ReservationOutcome.Status.RELEASED, null, null);
+    if (item != null) {
+      return switch (value(item, "status")) {
+        case "RELEASED" -> outcome(estimateId, workOrderId, ReservationOutcome.Status.RELEASED, null, null);
+        case "ENQUEUED" -> outcome(estimateId, workOrderId, ReservationOutcome.Status.ENQUEUED, null, null);
+        default -> outcome(estimateId, workOrderId, ReservationOutcome.Status.RESERVED, null, null);
+      };
     }
     return outcome(estimateId, workOrderId, ReservationOutcome.Status.RESERVED, null, null);
   }
@@ -297,9 +352,15 @@ public class DynamoReservationAdapter implements ReservationPort {
 
   private TransactWriteItem outboxPut(UUID workOrderId, UUID estimateId, UUID causationId, UUID sagaId,
       UUID correlationId, String traceparent, ReservationOutcome outcome) {
+    return outboxPut(workOrderId, estimateId, causationId, sagaId, correlationId, traceparent, outcome, null);
+  }
+
+  private TransactWriteItem outboxPut(UUID workOrderId, UUID estimateId, UUID causationId, UUID sagaId,
+      UUID correlationId, String traceparent, ReservationOutcome outcome, String reason) {
     UUID eventId = UUID.randomUUID();
     String type = switch (outcome.status()) {
       case RESERVED -> "parts.reserved";
+      case ENQUEUED -> "execution.enqueued";
       case REJECTED -> "parts.reservation-failed";
       case RELEASED -> "parts.released";
     };
@@ -318,6 +379,9 @@ public class DynamoReservationAdapter implements ReservationPort {
     if (outcome.code() != null) {
       data.put("code", outcome.code());
       data.put("message", outcome.message());
+    }
+    if (reason != null) {
+      data.put("reason", reason);
     }
     String payload;
     try {

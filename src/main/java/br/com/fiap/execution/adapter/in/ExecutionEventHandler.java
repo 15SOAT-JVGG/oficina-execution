@@ -4,6 +4,7 @@ import br.com.fiap.execution.application.ReservationService;
 import br.com.fiap.execution.application.command.RegisterPartCommand;
 import br.com.fiap.execution.application.command.ReleasePartsCommand;
 import br.com.fiap.execution.application.command.ReservePartsCommand;
+import br.com.fiap.execution.application.command.EnqueueExecutionCommand;
 import br.com.fiap.execution.domain.PartQuantity;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -35,9 +36,15 @@ public class ExecutionEventHandler {
         case "work-order.estimate-submission-requested" -> reservations.reserve(new ReservePartsCommand(
             uuid(root, "eventId"), uuid(root, "workOrderId"), uuid(data, "estimateId"),
             uuid(root, "sagaId"), uuid(root, "correlationId"), readParts(data.path("parts")), traceparent));
-        case "estimate.rejected", "estimate.expired" -> reservations.release(new ReleasePartsCommand(
+        case "estimate.approved" -> reservations.enqueue(new EnqueueExecutionCommand(
             uuid(root, "eventId"), uuid(root, "workOrderId"), uuid(data, "estimateId"),
             uuid(root, "sagaId"), uuid(root, "correlationId"), traceparent));
+        case "estimate.rejected" -> reservations.release(new ReleasePartsCommand(
+            uuid(root, "eventId"), uuid(root, "workOrderId"), uuid(data, "estimateId"),
+            uuid(root, "sagaId"), uuid(root, "correlationId"), type, "CUSTOMER_REJECTION", traceparent));
+        case "estimate.expired" -> reservations.release(new ReleasePartsCommand(
+            uuid(root, "eventId"), uuid(root, "workOrderId"), uuid(data, "estimateId"),
+            uuid(root, "sagaId"), uuid(root, "correlationId"), type, "ESTIMATE_EXPIRED", traceparent));
         case "part.created" -> reservations.registerPart(new RegisterPartCommand(
             uuid(root, "eventId"), uuid(data, "partId")));
         default -> throw new IllegalArgumentException("Unsupported Execution input event: " + type);
