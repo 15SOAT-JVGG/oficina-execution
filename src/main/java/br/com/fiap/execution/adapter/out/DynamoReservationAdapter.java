@@ -259,26 +259,28 @@ public class DynamoReservationAdapter implements ReservationPort {
   @Override
   public List<ExecutionSummary> queue() {
     return scanAll(reservationTable).stream()
-        .filter(item -> "ENQUEUED".equals(value(item, "status")))
+        .filter(item -> "ENQUEUED".equals(value(item, "status")) || "IN_PROGRESS".equals(value(item, "status")))
         .sorted(Comparator.comparing(item -> value(item, "enqueuedAt")))
         .map(this::summary).toList();
   }
 
   @Override
   public ExecutionSummary registerLabor(UUID workOrderId, LaborEntry labor) {
-    var reservation = findEnqueued(workOrderId);
+    var reservation = findActiveExecution(workOrderId);
     var entry = new HashMap<String, AttributeValue>();
     entry.put("description", string(labor.description()));
     entry.put("price", AttributeValue.fromN(labor.price().toPlainString()));
     if (labor.serviceItemId() != null) entry.put("serviceItemId", string(labor.serviceItemId().toString()));
     entry.put("registeredAt", string(Instant.now().toString()));
+    String now = Instant.now().toString();
     db.updateItem(r -> r.tableName(reservationTable).key(reservationKey(UUID.fromString(value(reservation, "estimateId"))))
-        .updateExpression("SET labor = list_append(if_not_exists(labor, :empty), :entry), updatedAt = :now")
-        .conditionExpression("#status = :enqueued")
+        .updateExpression("SET labor = list_append(if_not_exists(labor, :empty), :entry), #status = :inProgress, "
+            + "startedAt = if_not_exists(startedAt, :now), updatedAt = :now")
+        .conditionExpression("#status = :enqueued OR #status = :inProgress")
         .expressionAttributeNames(Map.of("#status", "status"))
         .expressionAttributeValues(Map.of(":empty", AttributeValue.fromL(List.of()),
-            ":entry", AttributeValue.fromL(List.of(AttributeValue.fromM(entry))), ":now", string(Instant.now().toString()),
-            ":enqueued", string("ENQUEUED"))));
+            ":entry", AttributeValue.fromL(List.of(AttributeValue.fromM(entry))), ":now", string(now),
+            ":enqueued", string("ENQUEUED"), ":inProgress", string("IN_PROGRESS"))));
     return summary(getReservation(UUID.fromString(value(reservation, "estimateId"))));
   }
 
@@ -287,7 +289,9 @@ public class DynamoReservationAdapter implements ReservationPort {
     var reservation = findByWorkOrder(workOrderId);
     String status = value(reservation, "status");
     if ("COMPLETED".equals(status)) return summary(reservation);
-    if (!"ENQUEUED".equals(status)) throw new IllegalStateException("Execution is not enqueued");
+    if (!"ENQUEUED".equals(status) && !"IN_PROGRESS".equals(status)) {
+      throw new IllegalStateException("Execution is not active");
+    }
     UUID estimateId = UUID.fromString(value(reservation, "estimateId"));
     UUID causationId = UUID.fromString(value(reservation, "enqueuedEventId"));
     UUID sagaId = UUID.fromString(value(reservation, "sagaId"));
@@ -298,9 +302,9 @@ public class DynamoReservationAdapter implements ReservationPort {
       db.transactWriteItems(r -> r.transactItems(
           TransactWriteItem.builder().update(Update.builder().tableName(reservationTable)
               .key(reservationKey(estimateId)).updateExpression("SET #status = :completed, updatedAt = :now")
-              .conditionExpression("#status = :enqueued")
+              .conditionExpression("#status = :expectedStatus")
               .expressionAttributeNames(Map.of("#status", "status"))
-              .expressionAttributeValues(Map.of(":completed", string("COMPLETED"), ":enqueued", string("ENQUEUED"),
+              .expressionAttributeValues(Map.of(":completed", string("COMPLETED"), ":expectedStatus", string(status),
                   ":now", string(now.toString()))).build()).build(),
           completionOutboxPut(workOrderId, estimateId, causationId, sagaId, correlationId, traceparent, finalAmount, now)));
       return summary(getReservation(estimateId));
@@ -311,9 +315,54 @@ public class DynamoReservationAdapter implements ReservationPort {
     }
   }
 
-  private Map<String, AttributeValue> findEnqueued(UUID workOrderId) {
+  @Override
+  public ExecutionSummary failExecution(UUID workOrderId, String reason) {
+    var reservation = findByWorkOrder(workOrderId);
+    String status = value(reservation, "status");
+    if ("FAILED".equals(status)) return summary(reservation);
+    if (!"IN_PROGRESS".equals(status)) throw new IllegalStateException("Only an in-progress execution can fail");
+    UUID estimateId = UUID.fromString(value(reservation, "estimateId"));
+    UUID causationId = UUID.fromString(value(reservation, "enqueuedEventId"));
+    UUID sagaId = UUID.fromString(value(reservation, "sagaId"));
+    UUID correlationId = UUID.fromString(value(reservation, "correlationId"));
+    String traceparent = reservation.containsKey("traceparent") ? value(reservation, "traceparent") : null;
+    Instant now = Instant.now();
+    try {
+      db.transactWriteItems(r -> r.transactItems(
+          TransactWriteItem.builder().update(Update.builder().tableName(reservationTable)
+              .key(reservationKey(estimateId)).updateExpression("SET #status = :failed, failureReason = :reason, updatedAt = :now")
+              .conditionExpression("#status = :inProgress")
+              .expressionAttributeNames(Map.of("#status", "status"))
+              .expressionAttributeValues(Map.of(":failed", string("FAILED"), ":inProgress", string("IN_PROGRESS"),
+                  ":reason", string(reason), ":now", string(now.toString()))).build()).build(),
+          failureOutboxPut(workOrderId, estimateId, causationId, sagaId, correlationId, traceparent, reason, now)));
+      return summary(getReservation(estimateId));
+    } catch (TransactionCanceledException exception) {
+      reservation = getReservation(estimateId);
+      if (reservation != null && "FAILED".equals(value(reservation, "status"))) return summary(reservation);
+      throw exception;
+    }
+  }
+
+  @Override
+  public int failStalledExecutions(Instant updatedBefore, String reason) {
+    int failed = 0;
+    for (var item : scanAll(reservationTable)) {
+      if ("IN_PROGRESS".equals(value(item, "status"))
+          && Instant.parse(value(item, "updatedAt")).isBefore(updatedBefore)) {
+        failExecution(UUID.fromString(value(item, "workOrderId")), reason);
+        failed++;
+      }
+    }
+    return failed;
+  }
+
+  private Map<String, AttributeValue> findActiveExecution(UUID workOrderId) {
     var item = findByWorkOrder(workOrderId);
-    if (!"ENQUEUED".equals(value(item, "status"))) throw new IllegalStateException("Execution is not enqueued");
+    String status = value(item, "status");
+    if (!"ENQUEUED".equals(status) && !"IN_PROGRESS".equals(status)) {
+      throw new IllegalStateException("Execution is not active");
+    }
     return item;
   }
 
@@ -342,7 +391,32 @@ public class DynamoReservationAdapter implements ReservationPort {
         .map(entry -> new LaborEntry(value(entry, "description"), new BigDecimal(entry.get("price").n()),
             entry.containsKey("serviceItemId") ? UUID.fromString(value(entry, "serviceItemId")) : null)).toList();
     return new ExecutionSummary(UUID.fromString(value(item, "workOrderId")), UUID.fromString(value(item, "estimateId")),
-        value(item, "status"), item.containsKey("enqueuedAt") ? value(item, "enqueuedAt") : "", labor);
+        value(item, "status"), item.containsKey("enqueuedAt") ? value(item, "enqueuedAt") : "", labor,
+        item.containsKey("failureReason") ? value(item, "failureReason") : null);
+  }
+
+  private TransactWriteItem failureOutboxPut(UUID workOrderId, UUID estimateId, UUID causationId, UUID sagaId,
+      UUID correlationId, String traceparent, String reason, Instant now) {
+    UUID eventId = UUID.randomUUID();
+    ObjectNode root = mapper.createObjectNode();
+    root.put("eventId", eventId.toString()); root.put("type", "execution.failed"); root.put("version", 1);
+    root.put("sagaId", sagaId.toString()); root.put("correlationId", correlationId.toString());
+    root.put("causationId", causationId.toString()); root.put("workOrderId", workOrderId.toString());
+    root.put("occurredAt", now.toString());
+    ObjectNode data = root.putObject("data"); data.put("estimateId", estimateId.toString());
+    data.put("code", "EXECUTION_FAILED"); data.put("reason", reason);
+    try {
+      String payload = mapper.writeValueAsString(root);
+      var item = new HashMap<String, AttributeValue>();
+      item.put("eventId", string(eventId.toString())); item.put("workOrderId", string(workOrderId.toString()));
+      item.put("eventType", string("execution.failed")); item.put("payload", string(payload));
+      item.put("createdAt", string(now.toString())); item.put("published", AttributeValue.fromBool(false));
+      if (traceparent != null && !traceparent.isBlank()) item.put("traceparent", string(traceparent));
+      return TransactWriteItem.builder().put(Put.builder().tableName(outboxTable).item(item)
+          .conditionExpression("attribute_not_exists(eventId)").build()).build();
+    } catch (JsonProcessingException exception) {
+      throw new IllegalStateException("Could not serialize Execution failure event", exception);
+    }
   }
 
   private TransactWriteItem completionOutboxPut(UUID workOrderId, UUID estimateId, UUID causationId, UUID sagaId,

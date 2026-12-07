@@ -24,8 +24,21 @@ public interface ReservationPort {
 
   ExecutionSummary complete(UUID workOrderId, BigDecimal finalAmount);
 
+  default ExecutionSummary failExecution(UUID workOrderId, String reason) {
+    throw new UnsupportedOperationException("Execution failure is unavailable");
+  }
+
+  default int failStalledExecutions(java.time.Instant updatedBefore, String reason) {
+    return 0;
+  }
+
   record LaborEntry(String description, BigDecimal price, UUID serviceItemId) {}
 
   record ExecutionSummary(UUID workOrderId, UUID estimateId, String status, String enqueuedAt,
-      List<LaborEntry> labor) {}
+      List<LaborEntry> labor, String failureReason) {
+    public ExecutionSummary(UUID workOrderId, UUID estimateId, String status, String enqueuedAt,
+        List<LaborEntry> labor) {
+      this(workOrderId, estimateId, status, enqueuedAt, labor, null);
+    }
+  }
 }
