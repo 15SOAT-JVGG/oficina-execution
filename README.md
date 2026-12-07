@@ -10,7 +10,11 @@ O Execution consome eventos v1 de `os-events.fifo` e `billing-events.fifo`, grav
 
 Para testes: inicie `docker compose up -d localstack`, configure `AWS_ACCESS_KEY_ID=local AWS_SECRET_ACCESS_KEY=local AWS_REGION=us-east-1 DYNAMODB_ENDPOINT=http://localhost:4566` e execute `mvn verify`. Os testes geram chaves temporárias. A aplicação na AWS usa cadeia padrão de credenciais AWS e requer `DYNAMODB_TABLE`, `AWS_REGION`, `JWT_PUBLIC_KEY_LOCATION` e `JWT_ISSUER`; `DYNAMODB_ENDPOINT` fica vazio. Infraestrutura da tabela: `oficina-infra-dynamo`.
 
-SonarCloud exige projeto, variável `SONAR_PROJECT_KEY` e secret `SONAR_TOKEN` no GitHub; configuração de branch protection exige permissão administrativa. Sem essas configurações o check não é considerado aprovado.
+SonarCloud usa projeto por serviço e autenticação OIDC do GitHub Actions; configure a variável
+`SONAR_PROJECT_KEY` e a confiança OIDC no SonarCloud, sem secret estático `SONAR_TOKEN`. O job
+falha se a autenticação ou o quality gate falhar. A configuração de branch protection exige
+permissão administrativa.
+
 # Deploy em EKS
 
 `k8s/base` contém Deployment, Services e HPA próprios; os overlays selecionam os namespaces
