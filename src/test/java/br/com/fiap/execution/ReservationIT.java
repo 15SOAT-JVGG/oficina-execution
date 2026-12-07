@@ -120,6 +120,45 @@ class ReservationIT {
   }
 
   @Test
+  void expiredDecisionReleasesReservationOnceWithExpirationReason() throws Exception {
+    UUID part = UUID.randomUUID(), workOrder = UUID.randomUUID(), estimate = UUID.randomUUID();
+    UUID sagaId = UUID.randomUUID(), correlationId = UUID.randomUUID();
+    UUID reservationEventId = UUID.randomUUID(), sentEventId = UUID.randomUUID();
+    UUID expirationEventId = UUID.randomUUID();
+    stock.adjust(part, 5);
+
+    var reservation = new ReservePartsCommand(reservationEventId, workOrder, estimate, sagaId, correlationId,
+        List.of(new PartQuantity(part, 3)), null);
+    assertEquals(ReservationOutcome.Status.RESERVED, reservations.reserve(reservation).status());
+    assertEquals(2, stock.get(part).orElseThrow().balance());
+
+    String expired = "{\"eventId\":\"" + expirationEventId + "\",\"type\":\"estimate.expired\","
+        + "\"version\":1,\"sagaId\":\"" + sagaId + "\",\"correlationId\":\"" + correlationId
+        + "\",\"causationId\":\"" + sentEventId + "\",\"workOrderId\":\"" + workOrder
+        + "\",\"occurredAt\":\"2026-12-06T12:00:00Z\",\"data\":{\"estimateId\":\"" + estimate
+        + "\"}}";
+    publish("billing-events.fifo", expired, workOrder.toString(), expirationEventId.toString(), null);
+
+    var released = receiveFor(workOrder, estimate, "parts.released");
+    assertEquals("ESTIMATE_EXPIRED", released.body.path("data").path("reason").asText());
+    assertEquals(expirationEventId.toString(), released.body.path("causationId").asText());
+    assertEquals(estimate.toString(), released.body.path("data").path("reservationId").asText());
+    assertEquals(5, stock.get(part).orElseThrow().balance());
+    assertEquals("RELEASED", db.getItem(r -> r.tableName("execution-test-reservations")
+        .key(Map.of("reservationId", AttributeValue.fromS(estimate.toString()))).consistentRead(true))
+        .item().get("status").s());
+
+    var duplicate = new ReleasePartsCommand(expirationEventId, workOrder, estimate, sagaId, correlationId,
+        "estimate.expired", "ESTIMATE_EXPIRED", null);
+    assertEquals(ReservationOutcome.Status.RELEASED, reservations.release(duplicate).status());
+    assertEquals(5, stock.get(part).orElseThrow().balance());
+    var emitted = outboxEventsCausedBy(expirationEventId).stream()
+        .filter(outboxEvent -> "parts.released".equals(outboxEvent.path("type").asText())).toList();
+    assertEquals(1, emitted.size());
+    assertEquals("ESTIMATE_EXPIRED", emitted.getFirst().path("data").path("reason").asText());
+  }
+
+  @Test
   void approvalEnqueuesReservedEstimateOnceAndPreservesDecisionContext() throws Exception {
     UUID part = UUID.randomUUID(), workOrder = UUID.randomUUID(), estimate = UUID.randomUUID();
     stock.adjust(part, 4);
