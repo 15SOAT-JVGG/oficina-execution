@@ -39,7 +39,7 @@ jobs:
           test -n "$SONAR_PROJECT_KEY" || { echo "Variável SONAR_PROJECT_KEY ausente" >&2; exit 1; }
           mvn -B org.sonarsource.scanner.maven:sonar-maven-plugin:5.0.0.4389:sonar -Dsonar.projectKey="$SONAR_PROJECT_KEY" -Dsonar.host.url=https://sonarcloud.io -Dsonar.organization=15soat-jvgg -Dsonar.qualitygate.wait=true
           if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
-            response="$(curl --fail --silent --show-error --retry 3 \
+            response="$(curl --fail --silent --show-error --retry 3 --user "$SONAR_TOKEN:" \
               "https://sonarcloud.io/api/measures/component?component=${SONAR_PROJECT_KEY}&metricKeys=new_coverage,new_lines_to_cover&pullRequest=${PR_NUMBER}")"
             coverage="$(jq -er '
               def measure($name): [.component.measures[] | select(.metric == $name) | .periods[0].value][0] // empty;
