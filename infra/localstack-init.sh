@@ -48,5 +48,5 @@ awslocal sns subscribe --topic-arn "$os_topic" --protocol sqs --notification-end
 awslocal sns subscribe --topic-arn "$billing_topic" --protocol sqs --notification-endpoint "$execution_queue_arn" \
   --attributes '{"RawMessageDelivery":"true","FilterPolicy":"{\"type\":[\"part.created\",\"estimate.approved\",\"estimate.rejected\",\"estimate.expired\"]}"}' >/dev/null
 awslocal sns subscribe --topic-arn "$execution_topic" --protocol sqs --notification-endpoint "$response_queue_arn" \
-  --attributes '{"RawMessageDelivery":"true","FilterPolicy":"{\"type\":[\"parts.reserved\",\"parts.reservation-failed\",\"parts.released\",\"execution.enqueued\"]}"}' >/dev/null
+  --attributes '{"RawMessageDelivery":"true","FilterPolicy":"{\"type\":[\"parts.reserved\",\"parts.reservation-failed\",\"parts.released\",\"execution.enqueued\",\"execution.completed\"]}"}' >/dev/null
 touch /tmp/execution-localstack-ready
