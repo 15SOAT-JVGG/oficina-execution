@@ -66,6 +66,29 @@ class ReservationIT {
   }
 
   @Test
+  void resumesPersistedReservationAfterServiceAdapterRestart() {
+    UUID workOrder = UUID.randomUUID(), estimate = UUID.randomUUID(), part = UUID.randomUUID(), event = UUID.randomUUID();
+    stock.adjust(part, 5);
+    var command = reserve(event, workOrder, estimate, new PartQuantity(part, 3));
+    assertEquals(ReservationOutcome.Status.RESERVED, reservations.reserve(command).status());
+
+    try (var restartedDb = DynamoDbClient.builder().endpointOverride(java.net.URI.create(TestResources.endpoint))
+        .region(Region.US_EAST_1)
+        .credentialsProvider(StaticCredentialsProvider.create(AwsBasicCredentials.create("local", "local"))).build()) {
+      var restartedAdapter = new DynamoReservationAdapter(restartedDb, new com.fasterxml.jackson.databind.ObjectMapper(),
+          "execution-test-stock", "execution-test-reservations", "execution-test-execution-inbox", "execution-test-outbox");
+      assertEquals(ReservationOutcome.Status.RESERVED, restartedAdapter.reserve(command).status());
+    }
+
+    assertEquals(2, stock.get(part).orElseThrow().balance());
+    assertTrue(db.getItem(r -> r.tableName("execution-test-execution-inbox")
+        .key(Map.of("eventId", AttributeValue.fromS(event.toString()))).consistentRead(true)).item().containsKey("eventId"));
+    assertEquals(1, db.scan(r -> r.tableName("execution-test-outbox")
+        .filterExpression("contains(payload, :causation)")
+        .expressionAttributeValues(Map.of(":causation", AttributeValue.fromS(event.toString())))).items().size());
+  }
+
+  @Test
   void concurrentWorkOrdersCompeteForLastUnitAndFailureIsAtomic() throws Exception {
     UUID part = UUID.randomUUID(), extra = UUID.randomUUID();
     stock.adjust(part, 1);
