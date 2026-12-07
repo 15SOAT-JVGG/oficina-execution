@@ -5,6 +5,7 @@ import br.com.fiap.execution.application.ReservationService;
 import jakarta.annotation.security.RolesAllowed;
 import jakarta.inject.Inject;
 import jakarta.ws.rs.BadRequestException;
+import jakarta.ws.rs.WebApplicationException;
 import jakarta.ws.rs.Consumes;
 import jakarta.ws.rs.GET;
 import jakarta.ws.rs.PATCH;
@@ -53,7 +54,22 @@ public class ExecutionResource {
     }
   }
 
+  @POST
+  @Path("/work-orders/{id}/failure")
+  @RolesAllowed({"ADMIN", "MECHANIC"})
+  public ReservationPort.ExecutionSummary fail(@PathParam("id") UUID workOrderId, FailureRequest request) {
+    try {
+      return service.failExecution(workOrderId, request == null ? null : request.reason());
+    } catch (IllegalArgumentException exception) {
+      throw new BadRequestException(exception.getMessage());
+    } catch (IllegalStateException exception) {
+      throw new WebApplicationException(exception.getMessage(), jakarta.ws.rs.core.Response.Status.CONFLICT);
+    }
+  }
+
   public record LaborRequest(String description, BigDecimal price, UUID serviceItemId) {}
 
   public record CloseRequest(BigDecimal finalValue) {}
+
+  public record FailureRequest(String reason) {}
 }

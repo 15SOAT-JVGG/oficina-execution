@@ -1,0 +1,15 @@
+{
+  "eventId": "8ef654bd-6d10-49e8-9519-fb9aebc504d2",
+  "type": "execution.failed",
+  "version": 1,
+  "sagaId": "4f874ab1-20f2-4e88-88fd-fdb07324b946",
+  "correlationId": "d34ca341-10d4-4e96-8d1f-56c4ba5dd2d9",
+  "causationId": "0f8c693c-5f4f-41ce-9ed0-6f52d12ff50b",
+  "workOrderId": "f6cb2e2d-4085-4f67-819b-8f4fa7417590",
+  "occurredAt": "2026-12-07T11:00:00Z",
+  "data": {
+    "estimateId": "a3b39957-75a9-4957-8f4f-0e0b4a9c415a",
+    "code": "EXECUTION_FAILED",
+    "reason": "The repair stopped before completion"
+  }
+}

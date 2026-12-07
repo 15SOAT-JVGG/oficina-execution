@@ -100,14 +100,19 @@ public class TestResources implements QuarkusTestResourceLifecycleManager {
       String osTopic = createTopic(sns, "os-events.fifo");
       String billingTopic = createTopic(sns, "billing-events.fifo");
       String executionTopic = createTopic(sns, "execution-events.fifo");
-      String executionQueue = createQueue(sqs, "execution-events.fifo");
+      String executionDlq = createQueue(sqs, "execution-events-dlq.fifo");
+      String executionDlqArn = queueArn(sqs, executionDlq);
+      String executionQueue = createQueue(sqs, "execution-events.fifo", Map.of(
+          software.amazon.awssdk.services.sqs.model.QueueAttributeName.FIFO_QUEUE, "true",
+          software.amazon.awssdk.services.sqs.model.QueueAttributeName.REDRIVE_POLICY,
+          "{\"deadLetterTargetArn\":\"" + executionDlqArn + "\",\"maxReceiveCount\":\"5\"}"));
       String responseQueue = createQueue(sqs, "assert-events.fifo");
       subscribe(sns, sqs, osTopic, executionQueue,
           "{\"type\":[\"work-order.estimate-submission-requested\"]}");
       subscribe(sns, sqs, billingTopic, executionQueue,
           "{\"type\":[\"part.created\",\"estimate.approved\",\"estimate.rejected\",\"estimate.expired\"]}");
       subscribe(sns, sqs, executionTopic, responseQueue,
-          "{\"type\":[\"parts.reserved\",\"parts.reservation-failed\",\"parts.released\",\"execution.enqueued\",\"execution.completed\"]}");
+          "{\"type\":[\"parts.reserved\",\"parts.reservation-failed\",\"parts.released\",\"execution.enqueued\",\"execution.completed\",\"execution.failed\"]}");
     }
   }
 
@@ -117,9 +122,13 @@ public class TestResources implements QuarkusTestResourceLifecycleManager {
   }
 
   private String createQueue(software.amazon.awssdk.services.sqs.SqsClient sqs, String name) {
-    String url = sqs.createQueue(r -> r.queueName(name)
-        .attributes(Map.of(software.amazon.awssdk.services.sqs.model.QueueAttributeName.FIFO_QUEUE, "true")))
-        .queueUrl();
+    return createQueue(sqs, name,
+        Map.of(software.amazon.awssdk.services.sqs.model.QueueAttributeName.FIFO_QUEUE, "true"));
+  }
+
+  private String createQueue(software.amazon.awssdk.services.sqs.SqsClient sqs, String name,
+      Map<software.amazon.awssdk.services.sqs.model.QueueAttributeName, String> attributes) {
+    String url = sqs.createQueue(r -> r.queueName(name).attributes(attributes)).queueUrl();
     String arn = queueArn(sqs, url);
     String policy = "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\","
         + "\"Principal\":\"*\",\"Action\":\"sqs:SendMessage\",\"Resource\":\"" + arn

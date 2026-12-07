@@ -50,4 +50,15 @@ public class ReservationService {
     }
     return port.complete(workOrderId, finalAmount);
   }
+
+  public ReservationPort.ExecutionSummary failExecution(UUID workOrderId, String reason) {
+    if (reason == null || reason.isBlank() || reason.trim().length() > 1000) {
+      throw new IllegalArgumentException("A failure reason must contain between 1 and 1000 characters");
+    }
+    return port.failExecution(workOrderId, reason.trim());
+  }
+
+  public int failStalledExecutions(java.time.Instant updatedBefore, String reason) {
+    return port.failStalledExecutions(updatedBefore, reason);
+  }
 }

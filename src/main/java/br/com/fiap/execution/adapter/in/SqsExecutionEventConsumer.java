@@ -8,7 +8,9 @@ import org.eclipse.microprofile.config.inject.ConfigProperty;
 import org.jboss.logging.Logger;
 import software.amazon.awssdk.services.sqs.SqsClient;
 import software.amazon.awssdk.services.sqs.model.DeleteMessageRequest;
+import software.amazon.awssdk.services.sqs.model.ChangeMessageVisibilityRequest;
 import software.amazon.awssdk.services.sqs.model.Message;
+import software.amazon.awssdk.services.sqs.model.MessageSystemAttributeName;
 import software.amazon.awssdk.services.sqs.model.ReceiveMessageRequest;
 
 @ApplicationScoped
@@ -35,7 +37,8 @@ public class SqsExecutionEventConsumer {
       return;
     }
     var request = ReceiveMessageRequest.builder().queueUrl(queueUrl.get()).maxNumberOfMessages(10)
-        .waitTimeSeconds(1).messageAttributeNames("All").build();
+        .waitTimeSeconds(1).messageAttributeNames("All")
+        .messageSystemAttributeNames(MessageSystemAttributeName.APPROXIMATE_RECEIVE_COUNT).build();
     for (Message message : sqs.receiveMessage(request).messages()) {
       try {
         String traceparent = message.messageAttributes().containsKey("traceparent")
@@ -44,7 +47,17 @@ public class SqsExecutionEventConsumer {
         sqs.deleteMessage(DeleteMessageRequest.builder().queueUrl(queueUrl.get())
             .receiptHandle(message.receiptHandle()).build());
       } catch (RuntimeException exception) {
-        LOG.error("Could not process Execution event; the SQS message will be retried", exception);
+        String receiveCount = message.attributes().get(MessageSystemAttributeName.APPROXIMATE_RECEIVE_COUNT);
+        int delay = SqsRetryPolicy.visibilitySeconds(receiveCount);
+        try {
+          sqs.changeMessageVisibility(ChangeMessageVisibilityRequest.builder().queueUrl(queueUrl.get())
+              .receiptHandle(message.receiptHandle()).visibilityTimeout(delay).build());
+          LOG.errorf(exception, "Execution event failed on attempt %s; retrying with %d seconds visibility delay",
+              receiveCount, delay);
+        } catch (RuntimeException visibilityFailure) {
+          exception.addSuppressed(visibilityFailure);
+          LOG.error("Execution event failed and retry visibility could not be extended", exception);
+        }
       }
     }
   }
