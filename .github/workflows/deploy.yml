@@ -1,0 +1,176 @@
+name: Deploy oficina-execution
+
+on:
+  push:
+    branches: [homolog, production]
+    paths-ignore: ["**/*.md"]
+  workflow_dispatch:
+    inputs:
+      image_sha:
+        description: Existing immutable ECR image SHA for rollback; leave empty to deploy this commit.
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-oficina-execution-${{ github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+  ECR_REPOSITORY_NAME: oficina-execution
+  IMAGE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.image_sha != '' && inputs.image_sha || github.sha }}
+
+jobs:
+  build:
+    name: Build and quality gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Validate target branch
+        env:
+          TARGET: ${{ github.ref_name }}
+        run: '[[ "$TARGET" == homolog || "$TARGET" == production ]]'
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: maven
+      - name: Verify
+        run: ./mvnw --batch-mode verify
+
+  image:
+    name: Publish or select immutable ECR image
+    needs: build
+    runs-on: ubuntu-latest
+    environment: ${{ github.ref_name }}
+    outputs:
+      repository_url: ${{ steps.registry.outputs.url }}
+    env:
+      AWS_ACCESS_KEY_ID: ${{ github.ref_name == 'homolog' && secrets.HOMOLOG_AWS_ACCESS_KEY_ID || github.ref_name == 'production' && secrets.AWS_ACCESS_KEY_ID || '' }}
+      AWS_SECRET_ACCESS_KEY: ${{ github.ref_name == 'homolog' && secrets.HOMOLOG_AWS_SECRET_ACCESS_KEY || github.ref_name == 'production' && secrets.AWS_SECRET_ACCESS_KEY || '' }}
+      AWS_SESSION_TOKEN: ${{ github.ref_name == 'homolog' && secrets.HOMOLOG_AWS_SESSION_TOKEN || github.ref_name == 'production' && secrets.AWS_SESSION_TOKEN || '' }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: registry
+        name: Resolve ECR repository
+        run: |
+          aws sts get-caller-identity >/dev/null
+          url="$(aws ecr describe-repositories --repository-names "$ECR_REPOSITORY_NAME" --query 'repositories[0].repositoryUri' --output text)"
+          [[ "$url" == *.amazonaws.com/* ]] || { echo 'Service ECR repository is unavailable.' >&2; exit 1; }
+          printf 'url=%s\n' "$url" >> "$GITHUB_OUTPUT"
+      - name: Build and publish this commit
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.image_sha == '' }}
+        env:
+          ECR_REPOSITORY_URL: ${{ steps.registry.outputs.url }}
+        run: |
+          aws ecr get-login-password --region "$AWS_REGION" | docker login --username AWS --password-stdin "${ECR_REPOSITORY_URL%%/*}"
+          docker build --file Dockerfile --tag "$ECR_REPOSITORY_URL:$IMAGE_TAG" .
+          docker push "$ECR_REPOSITORY_URL:$IMAGE_TAG"
+      - name: Confirm rollback image exists
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.image_sha != '' }}
+        env:
+          IMAGE_URL: ${{ steps.registry.outputs.url }}
+        run: |
+          [[ "$IMAGE_TAG" =~ ^[0-9a-f]{40}$ ]] || { echo 'image_sha must be a full 40-character SHA.' >&2; exit 1; }
+          aws ecr describe-images --repository-name "$ECR_REPOSITORY_NAME" --image-ids "imageTag=$IMAGE_TAG" >/dev/null
+
+  deploy:
+    name: Roll out to ${{ github.ref_name }}
+    needs: image
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: ${{ github.ref_name }}
+    outputs:
+      upstream_url: ${{ steps.deploy.outputs.url }}
+    env:
+      AWS_ACCESS_KEY_ID: ${{ github.ref_name == 'homolog' && secrets.HOMOLOG_AWS_ACCESS_KEY_ID || github.ref_name == 'production' && secrets.AWS_ACCESS_KEY_ID || '' }}
+      AWS_SECRET_ACCESS_KEY: ${{ github.ref_name == 'homolog' && secrets.HOMOLOG_AWS_SECRET_ACCESS_KEY || github.ref_name == 'production' && secrets.AWS_SECRET_ACCESS_KEY || '' }}
+      AWS_SESSION_TOKEN: ${{ github.ref_name == 'homolog' && secrets.HOMOLOG_AWS_SESSION_TOKEN || github.ref_name == 'production' && secrets.AWS_SESSION_TOKEN || '' }}
+      NAMESPACE: ${{ github.ref_name }}
+      ECR_REPOSITORY_URL: ${{ needs.image.outputs.repository_url }}
+      TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+      AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+      JWT_ISSUER: ${{ vars.JWT_ISSUER || 'oficina-api' }}
+      DYNAMODB_TABLE: ${{ vars.DYNAMODB_TABLE }}
+      DYNAMODB_RESERVATIONS_TABLE: ${{ vars.DYNAMODB_RESERVATIONS_TABLE }}
+      DYNAMODB_INBOX_TABLE: ${{ vars.DYNAMODB_INBOX_TABLE }}
+      DYNAMODB_OUTBOX_TABLE: ${{ vars.DYNAMODB_OUTBOX_TABLE }}
+      EXECUTION_EVENTS_SQS_QUEUE_URL: ${{ vars.EXECUTION_EVENTS_SQS_QUEUE_URL }}
+      EXECUTION_EVENTS_SNS_TOPIC_ARN: ${{ vars.EXECUTION_EVENTS_SNS_TOPIC_ARN }}
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-kubectl@v4
+        with:
+          version: v1.34.1
+      - name: Install Kustomize
+        run: |
+          curl -fsSL https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize%2Fv5.7.1/kustomize_v5.7.1_linux_amd64.tar.gz | sudo tar -xz -C /usr/local/bin kustomize
+      - name: Configure namespace-scoped Kubernetes access
+        env:
+          KUBE_CONFIG_B64: ${{ secrets.KUBE_CONFIG_B64 }}
+        run: |
+          [[ -n "$KUBE_CONFIG_B64" ]] || { echo "KUBE_CONFIG_B64 is missing in Environment $NAMESPACE." >&2; exit 1; }
+          file="$RUNNER_TEMP/kubeconfig"
+          (umask 077 && base64 --decode <<< "$KUBE_CONFIG_B64" > "$file")
+          echo "KUBECONFIG=$file" >> "$GITHUB_ENV"
+      - id: deploy
+        name: Configure runtime and roll out only oficina-execution
+        env:
+          JWT_PUBLIC_KEY_B64: ${{ secrets.JWT_PUBLIC_KEY_B64 }}
+        run: bash infra/scripts/deploy-service.sh
+      - name: Verify healthy NLB and publish service contract
+        env:
+          UPSTREAM_URL: ${{ steps.deploy.outputs.url }}
+          CLUSTER_NAME: oficina
+        run: |
+          [[ -n "$TF_STATE_BUCKET" && -n "$UPSTREAM_URL" ]] || { echo 'State bucket or service NLB URL is missing.' >&2; exit 1; }
+          ACCOUNT_ID="$(aws sts get-caller-identity --query Account --output text)"
+          hostname="${UPSTREAM_URL#http://}"
+          lb_arn="$(aws elbv2 describe-load-balancers --query "LoadBalancers[?DNSName=='$hostname'].LoadBalancerArn | [0]" --output text)"
+          [[ "$lb_arn" == arn:*:elasticloadbalancing:*:listener/net/* || "$lb_arn" == arn:*:elasticloadbalancing:*:loadbalancer/net/* ]] || { echo 'Cannot resolve internal NLB.' >&2; exit 1; }
+          listener="$(aws elbv2 describe-listeners --load-balancer-arn "$lb_arn" --query 'Listeners[?Port==`80`].ListenerArn | [0]' --output text)"
+          target_group="$(aws elbv2 describe-target-groups --load-balancer-arn "$lb_arn" --query 'TargetGroups[0].TargetGroupArn' --output text)"
+          healthy="$(aws elbv2 describe-target-health --target-group-arn "$target_group" --query 'length(TargetHealthDescriptions[?TargetHealth.State==`healthy`])' --output text)"
+          [[ "$listener" == arn:*:elasticloadbalancing:*:listener/net/* && "$healthy" =~ ^[1-9][0-9]*$ ]] || { echo 'Service NLB has no healthy target/listener.' >&2; exit 1; }
+          jq -n --arg account_id "$ACCOUNT_ID" --arg region "$AWS_REGION" --arg environment "$NAMESPACE" --arg cluster_name "$CLUSTER_NAME" --arg upstream_url "$UPSTREAM_URL" --arg listener_arn "$listener" --arg source_sha "$IMAGE_TAG" '{contract_version:1,account_id:$account_id,region:$region,environment:$environment,cluster_name:$cluster_name,upstream_url:$upstream_url,integration_listener_arn:$listener_arn,source_sha:$source_sha}' > "$RUNNER_TEMP/service-upstream.json"
+          aws s3 cp "$RUNNER_TEMP/service-upstream.json" "s3://$TF_STATE_BUCKET/oficina/config/v1/$NAMESPACE/execution-upstream.json" --content-type application/json --only-show-errors
+
+  reconcile:
+    name: Reconcile API Gateway
+    needs: [deploy]
+    uses: 15SOAT-JVGG/oficina-infra-k8s/.github/workflows/reconcile.yml@460a3f5de2c514c9916b6e0f0cb3be96e34e2f7d
+    with:
+      environment: ${{ github.ref_name }}
+      source_kind: execution
+      source_sha: ${{ github.event_name == 'workflow_dispatch' && inputs.image_sha != '' && inputs.image_sha || github.sha }}
+      infra_ref: 460a3f5de2c514c9916b6e0f0cb3be96e34e2f7d
+      aws_region: ${{ vars.AWS_REGION || 'us-east-1' }}
+      tf_state_bucket: ${{ vars.TF_STATE_BUCKET }}
+      jwt_issuer: ${{ vars.JWT_ISSUER || 'oficina-api' }}
+    secrets:
+      AWS_ACCESS_KEY_ID: ${{ github.ref_name == 'production' && secrets.AWS_ACCESS_KEY_ID || '' }}
+      AWS_SECRET_ACCESS_KEY: ${{ github.ref_name == 'production' && secrets.AWS_SECRET_ACCESS_KEY || '' }}
+      AWS_SESSION_TOKEN: ${{ github.ref_name == 'production' && secrets.AWS_SESSION_TOKEN || '' }}
+      HOMOLOG_AWS_ACCESS_KEY_ID: ${{ github.ref_name == 'homolog' && secrets.HOMOLOG_AWS_ACCESS_KEY_ID || '' }}
+      HOMOLOG_AWS_SECRET_ACCESS_KEY: ${{ github.ref_name == 'homolog' && secrets.HOMOLOG_AWS_SECRET_ACCESS_KEY || '' }}
+      HOMOLOG_AWS_SESSION_TOKEN: ${{ github.ref_name == 'homolog' && secrets.HOMOLOG_AWS_SESSION_TOKEN || '' }}
+      AUTHORIZER_TEST_CUSTOMER_CPF: ${{ secrets.AUTHORIZER_TEST_CUSTOMER_CPF }}
+
+  smoke_test:
+    name: Smoke oficina-execution through API Gateway
+    needs: [deploy, reconcile]
+    runs-on: ubuntu-latest
+    environment: ${{ github.ref_name }}
+    env:
+      APP_SEED_ADMIN_USERNAME: ${{ vars.APP_SEED_ADMIN_USERNAME || 'admin' }}
+      APP_SEED_ADMIN_PASSWORD: ${{ secrets.APP_SEED_ADMIN_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify oficina-execution routes through the Gateway
+        run: bash infra/scripts/smoke-test.sh "${{ needs.reconcile.outputs.gateway_url }}"
+
