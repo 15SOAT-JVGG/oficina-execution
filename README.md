@@ -24,8 +24,10 @@ publica `execution-upstream.json` se o NLB tiver listener e target saudável. A 
 as rotas autenticadas de execução/estoque no API Gateway. O smoke usa login ADMIN do OS e
 `GET /execution/queue`. O rollback manual seleciona uma imagem SHA existente no ECR.
 
-Configure em cada GitHub Environment `KUBE_CONFIG_B64`, credenciais AWS e
-`JWT_PUBLIC_KEY_B64` do OS. Variables necessárias: `DYNAMODB_TABLE`,
+Configure em cada GitHub Environment `KUBE_CONFIG_B64` e `JWT_PUBLIC_KEY_B64` do OS. Para homolog,
+use `HOMOLOG_AWS_ACCESS_KEY_ID`, `HOMOLOG_AWS_SECRET_ACCESS_KEY` e `HOMOLOG_AWS_SESSION_TOKEN`; para
+production, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` e `AWS_SESSION_TOKEN`. Cadastre-os no
+Environment deste repositório, sem ampliar o escopo dos secrets da Organization. Variables necessárias: `DYNAMODB_TABLE`,
 `DYNAMODB_RESERVATIONS_TABLE`, `DYNAMODB_INBOX_TABLE`, `DYNAMODB_OUTBOX_TABLE`,
 `EXECUTION_EVENTS_SQS_QUEUE_URL`, `EXECUTION_EVENTS_SNS_TOPIC_ARN`, `JWT_ISSUER`,
 `AWS_REGION` e `TF_STATE_BUCKET`; o secret `APP_SEED_ADMIN_PASSWORD` habilita o smoke. Tabelas
