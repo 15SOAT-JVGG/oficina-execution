@@ -397,49 +397,47 @@ public class DynamoReservationAdapter implements ReservationPort {
 
   private TransactWriteItem failureOutboxPut(UUID workOrderId, UUID estimateId, UUID causationId, UUID sagaId,
       UUID correlationId, String traceparent, String reason, Instant now) {
-    UUID eventId = UUID.randomUUID();
-    ObjectNode root = mapper.createObjectNode();
-    root.put("eventId", eventId.toString()); root.put("type", "execution.failed"); root.put("version", 1);
-    root.put("sagaId", sagaId.toString()); root.put("correlationId", correlationId.toString());
-    root.put("causationId", causationId.toString()); root.put("workOrderId", workOrderId.toString());
-    root.put("occurredAt", now.toString());
-    ObjectNode data = root.putObject("data"); data.put("estimateId", estimateId.toString());
+    ObjectNode root = eventEnvelope("execution.failed", workOrderId, estimateId, causationId, sagaId,
+        correlationId, now);
+    ObjectNode data = (ObjectNode) root.path("data");
     data.put("code", "EXECUTION_FAILED"); data.put("reason", reason);
-    try {
-      String payload = mapper.writeValueAsString(root);
-      var item = new HashMap<String, AttributeValue>();
-      item.put("eventId", string(eventId.toString())); item.put("workOrderId", string(workOrderId.toString()));
-      item.put("eventType", string("execution.failed")); item.put("payload", string(payload));
-      item.put("createdAt", string(now.toString())); item.put("published", AttributeValue.fromBool(false));
-      if (traceparent != null && !traceparent.isBlank()) item.put("traceparent", string(traceparent));
-      return TransactWriteItem.builder().put(Put.builder().tableName(outboxTable).item(item)
-          .conditionExpression("attribute_not_exists(eventId)").build()).build();
-    } catch (JsonProcessingException exception) {
-      throw new IllegalStateException("Could not serialize Execution failure event", exception);
-    }
+    return eventOutboxPut("execution.failed", root, workOrderId, traceparent, now);
   }
 
   private TransactWriteItem completionOutboxPut(UUID workOrderId, UUID estimateId, UUID causationId, UUID sagaId,
       UUID correlationId, String traceparent, BigDecimal finalAmount, Instant now) {
-    UUID eventId = UUID.randomUUID();
+    ObjectNode root = eventEnvelope("execution.completed", workOrderId, estimateId, causationId, sagaId,
+        correlationId, now);
+    ObjectNode data = (ObjectNode) root.path("data");
+    if (finalAmount != null) data.put("finalAmount", finalAmount);
+    return eventOutboxPut("execution.completed", root, workOrderId, traceparent, now);
+  }
+
+  private ObjectNode eventEnvelope(String type, UUID workOrderId, UUID estimateId, UUID causationId, UUID sagaId,
+      UUID correlationId, Instant now) {
     ObjectNode root = mapper.createObjectNode();
-    root.put("eventId", eventId.toString()); root.put("type", "execution.completed"); root.put("version", 1);
+    root.put("eventId", UUID.randomUUID().toString()); root.put("type", type); root.put("version", 1);
     root.put("sagaId", sagaId.toString()); root.put("correlationId", correlationId.toString());
     root.put("causationId", causationId.toString()); root.put("workOrderId", workOrderId.toString());
     root.put("occurredAt", now.toString());
-    ObjectNode data = root.putObject("data"); data.put("estimateId", estimateId.toString());
-    if (finalAmount != null) data.put("finalAmount", finalAmount);
+    root.putObject("data").put("estimateId", estimateId.toString());
+    return root;
+  }
+
+  private TransactWriteItem eventOutboxPut(String eventType, ObjectNode root, UUID workOrderId,
+      String traceparent, Instant now) {
     try {
       String payload = mapper.writeValueAsString(root);
       var item = new HashMap<String, AttributeValue>();
-      item.put("eventId", string(eventId.toString())); item.put("workOrderId", string(workOrderId.toString()));
-      item.put("eventType", string("execution.completed")); item.put("payload", string(payload));
+      item.put("eventId", string(root.path("eventId").asText()));
+      item.put("workOrderId", string(workOrderId.toString()));
+      item.put("eventType", string(eventType)); item.put("payload", string(payload));
       item.put("createdAt", string(now.toString())); item.put("published", AttributeValue.fromBool(false));
       if (traceparent != null && !traceparent.isBlank()) item.put("traceparent", string(traceparent));
       return TransactWriteItem.builder().put(Put.builder().tableName(outboxTable).item(item)
           .conditionExpression("attribute_not_exists(eventId)").build()).build();
     } catch (JsonProcessingException exception) {
-      throw new IllegalStateException("Could not serialize Execution completion event", exception);
+      throw new IllegalStateException("Could not serialize Execution event", exception);
     }
   }
 
