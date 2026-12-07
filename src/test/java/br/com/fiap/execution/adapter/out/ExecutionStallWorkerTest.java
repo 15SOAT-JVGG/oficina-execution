@@ -33,4 +33,17 @@ class ExecutionStallWorkerTest {
     assertThrows(IllegalStateException.class,
         () -> new ExecutionStallWorker(reservations, Duration.ofMinutes(-1)).scan());
   }
+
+  @Test
+  void scheduledScanLogsOnlyWhenExecutionsWereFailed() {
+    ReservationService reservations = mock(ReservationService.class);
+    var worker = new ExecutionStallWorker(reservations, Duration.ofHours(1));
+    when(reservations.failStalledExecutions(any(Instant.class), any(String.class))).thenReturn(0);
+
+    worker.scheduledScan();
+
+    verify(reservations).failStalledExecutions(any(Instant.class), any(String.class));
+    when(reservations.failStalledExecutions(any(Instant.class), any(String.class))).thenReturn(1);
+    worker.scheduledScan();
+  }
 }
