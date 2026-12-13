@@ -40,7 +40,7 @@ jobs:
           java-version: "21"
           cache: maven
       - name: Verify
-        run: ./mvnw --batch-mode verify
+        run: mvn --batch-mode verify
 
   image:
     name: Publish or select immutable ECR image
