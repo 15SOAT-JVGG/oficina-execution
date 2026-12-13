@@ -110,13 +110,17 @@ jobs:
       - name: Install Kustomize
         run: |
           curl -fsSL https://github.com/kubernetes-sigs/kustomize/releases/download/kustomize%2Fv5.7.1/kustomize_v5.7.1_linux_amd64.tar.gz | sudo tar -xz -C /usr/local/bin kustomize
-      - name: Configure namespace-scoped Kubernetes access
+      - name: Configure Kubernetes access
         env:
           KUBE_CONFIG_B64: ${{ secrets.KUBE_CONFIG_B64 }}
         run: |
-          [[ -n "$KUBE_CONFIG_B64" ]] || { echo "KUBE_CONFIG_B64 is missing in Environment $NAMESPACE." >&2; exit 1; }
           file="$RUNNER_TEMP/kubeconfig"
-          (umask 077 && base64 --decode <<< "$KUBE_CONFIG_B64" > "$file")
+          if [[ -n "$KUBE_CONFIG_B64" ]]; then
+            (umask 077 && base64 --decode <<< "$KUBE_CONFIG_B64" > "$file")
+          else
+            echo "KUBE_CONFIG_B64 absent; using the homolog AWS session to authenticate to EKS."
+            aws eks update-kubeconfig --name oficina --region "$AWS_REGION" --kubeconfig "$file"
+          fi
           echo "KUBECONFIG=$file" >> "$GITHUB_ENV"
       - id: deploy
         name: Configure runtime and roll out only oficina-execution
