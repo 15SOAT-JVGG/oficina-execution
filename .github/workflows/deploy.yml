@@ -131,7 +131,7 @@ jobs:
         if: failure()
         run: |
           kubectl get pods --namespace "$NAMESPACE" \
-            -o 'custom-columns=NAME:.metadata.name,PHASE:.status.phase,READY:.status.containerStatuses[*].ready,RESTARTS:.status.containerStatuses[*].restartCount,NODE:.spec.nodeName' \
+            -o 'custom-columns=NAME:.metadata.name,PHASE:.status.phase,READY:.status.containerStatuses[*].ready,RESTARTS:.status.containerStatuses[*].restartCount,WAITING:.status.containerStatuses[*].state.waiting.reason,LAST_EXIT:.status.containerStatuses[*].lastState.terminated.exitCode,LAST_REASON:.status.containerStatuses[*].lastState.terminated.reason,NODE:.spec.nodeName' \
             || true
           kubectl describe deployment/oficina-execution --namespace "$NAMESPACE" \
             | sed -n '/Conditions:/,$p' || true
@@ -139,6 +139,14 @@ jobs:
             --sort-by=.lastTimestamp \
             -o 'custom-columns=LAST:.lastTimestamp,REASON:.reason,OBJECT:.involvedObject.name,MESSAGE:.message' \
             | tail -n 30 || true
+          for pod in $(kubectl get pods --namespace "$NAMESPACE" \
+            -l app.kubernetes.io/name=oficina-execution -o name); do
+            echo "Recent startup errors for $pod (values redacted):"
+            kubectl logs "$pod" --namespace "$NAMESPACE" --all-containers --previous --tail=80 2>/dev/null \
+              | grep -Ei 'error|fatal|exception|caused by|startup failed|accessdenied|timeout|not found|invalid' \
+              | sed -E 's/((password|token|secret|credential|authorization|api[_-]?key)[=:][[:space:]]*)[^[:space:],]+/\1[REDACTED]/Ig; s/[A-Za-z0-9+/=_-]{80,}/[REDACTED_LONG_VALUE]/g' \
+              || true
+          done
       - name: Verify healthy NLB and publish service contract
         env:
           UPSTREAM_URL: ${{ steps.deploy.outputs.url }}
