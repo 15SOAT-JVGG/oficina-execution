@@ -1,0 +1,84 @@
+name: SQS/SNS Terraform
+
+on:
+  pull_request:
+    paths: ["terraform/**", ".github/workflows/sqs-terraform.yml"]
+  push:
+    branches: [main, homolog, production]
+    paths: ["terraform/**", ".github/workflows/sqs-terraform.yml"]
+  workflow_dispatch:
+    inputs:
+      environment:
+        type: choice
+        required: true
+        options: [homolog, production]
+      operation:
+        type: choice
+        required: true
+        options: [plan, apply]
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: terraform
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.10.5
+      - run: terraform fmt -check -recursive
+      - run: terraform init -backend=false -input=false
+      - run: terraform validate -no-color
+
+  plan_apply:
+    if: github.event_name == 'workflow_dispatch'
+    needs: validate
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    concurrency:
+      group: sqs-terraform-${{ inputs.environment }}
+      cancel-in-progress: false
+    defaults:
+      run:
+        working-directory: terraform
+    env:
+      AWS_ACCESS_KEY_ID: ${{ inputs.environment == 'homolog' && secrets.HOMOLOG_AWS_ACCESS_KEY_ID || secrets.AWS_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ inputs.environment == 'homolog' && secrets.HOMOLOG_AWS_SECRET_ACCESS_KEY || secrets.AWS_SECRET_ACCESS_KEY }}
+      AWS_SESSION_TOKEN: ${{ inputs.environment == 'homolog' && secrets.HOMOLOG_AWS_SESSION_TOKEN || secrets.AWS_SESSION_TOKEN }}
+      AWS_REGION: ${{ vars.AWS_REGION || 'us-east-1' }}
+      TF_STATE_BUCKET: ${{ vars.TF_STATE_BUCKET }}
+      TF_VAR_environment: ${{ inputs.environment }}
+      TF_VAR_aws_region: ${{ vars.AWS_REGION || 'us-east-1' }}
+      TF_VAR_os_topic_arn: ${{ vars.OS_EVENTS_SNS_TOPIC_ARN }}
+      TF_VAR_billing_topic_arn: ${{ vars.BILLING_EVENTS_SNS_TOPIC_ARN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.10.5
+      - name: Check AWS session and state configuration
+        run: |
+          [[ -n "$AWS_ACCESS_KEY_ID" && -n "$AWS_SECRET_ACCESS_KEY" && -n "$AWS_SESSION_TOKEN" && -n "$TF_STATE_BUCKET" ]] || {
+            echo 'AWS session secrets or TF_STATE_BUCKET are missing in the selected GitHub Environment.' >&2
+            exit 1
+          }
+          aws sts get-caller-identity >/dev/null
+      - name: Initialize isolated service state
+        run: terraform init -input=false -backend-config="bucket=$TF_STATE_BUCKET" -backend-config="key=oficina-execution/$TF_VAR_environment/messaging/terraform.tfstate" -backend-config="region=$AWS_REGION" -backend-config="use_lockfile=true"
+      - name: Plan
+        run: terraform plan -input=false -lock-timeout=60s -var-file="envs/$TF_VAR_environment.tfvars" -out=tfplan -no-color
+      - name: Apply reviewed plan
+        if: inputs.operation == 'apply'
+        run: terraform apply -input=false -lock-timeout=60s -auto-approve tfplan
+      - name: Publish safe outputs to workflow summary
+        if: inputs.operation == 'apply'
+        run: |
+          printf 'SNS topic ARN: `%s`\nSQS queue URL: `%s`\nDLQ URL: `%s`\n' \
+            "$(terraform output -raw events_sns_topic_arn)" \
+            "$(terraform output -raw events_sqs_queue_url)" \
+            "$(terraform output -raw events_sqs_dlq_url)" >> "$GITHUB_STEP_SUMMARY"
