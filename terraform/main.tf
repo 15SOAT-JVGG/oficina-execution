@@ -34,7 +34,7 @@ resource "aws_sns_topic_policy" "events" {
       Sid       = "DenyInsecureTransport"
       Effect    = "Deny"
       Principal = "*"
-      Action    = "sns:*"
+      Action    = "sns:Publish"
       Resource  = aws_sns_topic.events.arn
       Condition = { Bool = { "aws:SecureTransport" = "false" } }
     }]
