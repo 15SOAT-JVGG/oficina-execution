@@ -3,3 +3,18 @@ kind: Kustomization
 namespace: homolog
 resources:
   - ../../base
+# Homologação guarda todos os traces: com 10% a Saga demonstrada quase nunca apareceria inteira.
+patches:
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: oficina-execution
+      spec:
+        template:
+          spec:
+            containers:
+              - name: api
+                env:
+                  - name: OTEL_TRACES_SAMPLER_ARG
+                    value: "1.0"

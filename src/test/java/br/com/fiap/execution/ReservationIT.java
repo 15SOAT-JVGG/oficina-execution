@@ -37,6 +37,17 @@ class ReservationIT {
   @Inject DynamoDbClient db;
   private final ConcurrentLinkedQueue<Event> unmatchedResponses = new ConcurrentLinkedQueue<>();
 
+  private static final String TRACEPARENT = "00-11111111111111111111111111111111-2222222222222222-01";
+
+  /** A resposta fica no trace recebido, como filha do span deste consumo. */
+  private static void assertContinuesTrace(String received, String sent) {
+    String[] parent = received.split("-");
+    String[] child = sent.split("-");
+    assertEquals(4, child.length);
+    assertEquals(parent[1], child[1]);
+    org.junit.jupiter.api.Assertions.assertNotEquals(parent[2], child[2]);
+  }
+
   @BeforeEach
   void clearResponseQueue() throws Exception {
     unmatchedResponses.clear();
@@ -54,11 +65,11 @@ class ReservationIT {
     UUID workOrder = UUID.randomUUID(), estimate = UUID.randomUUID(), part = UUID.randomUUID(), event = UUID.randomUUID();
     stock.adjust(part, 5);
     String payload = request(event, workOrder, estimate, part, 3);
-    publish("os-events.fifo", payload, workOrder.toString(), event.toString(), "00-abc-def-01");
+    publish("os-events.fifo", payload, workOrder.toString(), event.toString(), TRACEPARENT);
     var response = receiveFor(workOrder, estimate, "parts.reserved");
     assertEquals("parts.reserved", response.type);
     assertEquals(estimate.toString(), response.body.path("data").path("reservationId").asText());
-    assertEquals("00-abc-def-01", response.traceparent);
+    assertContinuesTrace(TRACEPARENT, response.traceparent);
     assertEquals(2, stock.get(part).orElseThrow().balance());
 
     publish("os-events.fifo", payload, workOrder.toString(), event.toString(), null);
@@ -189,7 +200,7 @@ class ReservationIT {
     assertEquals(ReservationOutcome.Status.RESERVED, reservations.reserve(reservation).status());
 
     UUID decisionEvent = UUID.randomUUID();
-    String traceparent = "00-11111111111111111111111111111111-2222222222222222-01";
+    String traceparent = TRACEPARENT;
     String approval = envelope(decisionEvent, "estimate.approved", workOrder.toString(),
         "\"data\":{\"estimateId\":\"" + estimate + "\"}");
     publish("billing-events.fifo", approval, workOrder.toString(), decisionEvent.toString(), traceparent);
@@ -198,7 +209,7 @@ class ReservationIT {
     assertEquals(decisionEvent.toString(), enqueued.body.path("causationId").asText());
     assertEquals(estimate.toString(), enqueued.body.path("data").path("reservationId").asText());
     assertEquals(estimate.toString(), enqueued.body.path("data").path("estimateId").asText());
-    assertEquals(traceparent, enqueued.traceparent);
+    assertContinuesTrace(traceparent, enqueued.traceparent);
     assertEquals(1, stock.get(part).orElseThrow().balance());
     assertEquals("ENQUEUED", db.getItem(r -> r.tableName("execution-test-reservations")
         .key(Map.of("reservationId", AttributeValue.fromS(estimate.toString()))).consistentRead(true))
