@@ -17,6 +17,14 @@ class DynamoConfigTest {
   }
 
   @Test
+  void ignoresABlankEndpoint() {
+    try (var client = new DynamoConfig().client(
+        "us-east-2", Optional.of(" "), Optional.empty(), Optional.empty())) {
+      assertTrue(client.serviceClientConfiguration().endpointOverride().isEmpty());
+    }
+  }
+
+  @Test
   void usesTheConfiguredLocalEndpoint() {
     try (var client = new DynamoConfig().client(
         "us-east-1", Optional.of("http://localhost:4566"), Optional.of("test"), Optional.of("test"))) {
