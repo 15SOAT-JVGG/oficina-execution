@@ -17,7 +17,7 @@ public class DynamoConfig {
   @ApplicationScoped
   DynamoDbClient client(
       @ConfigProperty(name = "execution.dynamo.region") String region,
-      @ConfigProperty(name = "execution.dynamo.endpoint") String endpoint,
+      @ConfigProperty(name = "execution.dynamo.endpoint") Optional<String> endpoint,
       @ConfigProperty(name = "execution.aws.access-key-id") Optional<String> accessKey,
       @ConfigProperty(name = "execution.aws.secret-access-key") Optional<String> secretKey) {
     var builder = DynamoDbClient.builder()
@@ -28,7 +28,7 @@ public class DynamoConfig {
     } else {
       builder.credentialsProvider(DefaultCredentialsProvider.create());
     }
-    if (!endpoint.isBlank()) builder.endpointOverride(URI.create(endpoint));
+    endpoint.filter(value -> !value.isBlank()).ifPresent(value -> builder.endpointOverride(URI.create(value)));
     return builder.build();
   }
 }
