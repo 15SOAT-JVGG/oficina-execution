@@ -1,5 +1,6 @@
 package br.com.fiap.execution.adapter.in;
 
+import io.opentelemetry.api.trace.Span;
 import io.quarkus.scheduler.Scheduled;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
@@ -19,15 +20,18 @@ public class SqsExecutionEventConsumer {
 
   private final SqsClient sqs;
   private final ExecutionEventHandler handler;
+  private final EventTracing tracing;
   private final Optional<String> queueUrl;
 
   @Inject
   public SqsExecutionEventConsumer(
       SqsClient sqs,
       ExecutionEventHandler handler,
+      EventTracing tracing,
       @ConfigProperty(name = "execution.events.sqs-queue-url") Optional<String> queueUrl) {
     this.sqs = sqs;
     this.handler = handler;
+    this.tracing = tracing;
     this.queueUrl = queueUrl;
   }
 
@@ -40,13 +44,16 @@ public class SqsExecutionEventConsumer {
         .waitTimeSeconds(1).messageAttributeNames("All")
         .messageSystemAttributeNames(MessageSystemAttributeName.APPROXIMATE_RECEIVE_COUNT).build();
     for (Message message : sqs.receiveMessage(request).messages()) {
-      try {
-        String traceparent = message.messageAttributes().containsKey("traceparent")
-            ? message.messageAttributes().get("traceparent").stringValue() : null;
-        handler.handle(message.body(), traceparent);
+      String traceparent = message.messageAttributes().containsKey("traceparent")
+          ? message.messageAttributes().get("traceparent").stringValue() : null;
+      Span span = tracing.startConsumer(message.body(), traceparent);
+      RuntimeException failure = null;
+      try (var ignored = span.makeCurrent()) {
+        handler.handle(message.body(), EventTracing.traceparent(span, traceparent));
         sqs.deleteMessage(DeleteMessageRequest.builder().queueUrl(queueUrl.get())
             .receiptHandle(message.receiptHandle()).build());
       } catch (RuntimeException exception) {
+        failure = exception;
         String receiveCount = message.attributes().get(MessageSystemAttributeName.APPROXIMATE_RECEIVE_COUNT);
         int delay = SqsRetryPolicy.visibilitySeconds(receiveCount);
         try {
@@ -58,6 +65,8 @@ public class SqsExecutionEventConsumer {
           exception.addSuppressed(visibilityFailure);
           LOG.error("Execution event failed and retry visibility could not be extended", exception);
         }
+      } finally {
+        tracing.end(span, message.body(), failure);
       }
     }
   }

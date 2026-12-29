@@ -7,6 +7,7 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import io.opentelemetry.api.OpenTelemetry;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -21,10 +22,12 @@ import software.amazon.awssdk.services.sqs.model.ReceiveMessageRequest;
 import software.amazon.awssdk.services.sqs.model.ReceiveMessageResponse;
 
 class SqsExecutionEventConsumerTest {
+  private static final EventTracing TRACING = new EventTracing(OpenTelemetry.noop());
+
   @Test
   void skipsPollingWhenQueueUrlIsMissing() {
     SqsClient sqs = mock(SqsClient.class);
-    var consumer = new SqsExecutionEventConsumer(sqs, mock(ExecutionEventHandler.class), Optional.empty());
+    var consumer = new SqsExecutionEventConsumer(sqs, mock(ExecutionEventHandler.class), TRACING, Optional.empty());
 
     consumer.poll();
 
@@ -40,7 +43,7 @@ class SqsExecutionEventConsumerTest {
             .dataType("String").stringValue("00-trace-span-01").build())).build();
     when(sqs.receiveMessage(any(ReceiveMessageRequest.class)))
         .thenReturn(ReceiveMessageResponse.builder().messages(message).build());
-    var consumer = new SqsExecutionEventConsumer(sqs, handler, Optional.of("queue"));
+    var consumer = new SqsExecutionEventConsumer(sqs, handler, TRACING, Optional.of("queue"));
 
     consumer.poll();
 
@@ -57,7 +60,7 @@ class SqsExecutionEventConsumerTest {
     when(sqs.receiveMessage(any(ReceiveMessageRequest.class)))
         .thenReturn(ReceiveMessageResponse.builder().messages(message).build());
     doThrow(new IllegalArgumentException("bad event")).when(handler).handle("bad", null);
-    var consumer = new SqsExecutionEventConsumer(sqs, handler, Optional.of("queue"));
+    var consumer = new SqsExecutionEventConsumer(sqs, handler, TRACING, Optional.of("queue"));
 
     consumer.poll();
 
