@@ -62,6 +62,7 @@ public class TestResources implements QuarkusTestResourceLifecycleManager {
           Map.entry("execution.dynamo.inbox-table", "execution-test-execution-inbox"),
           Map.entry("execution.dynamo.outbox-table", "execution-test-outbox"),
           Map.entry("execution.events.region", "us-east-1"),
+          Map.entry("execution.dynamo.region", "us-east-1"),
           Map.entry("execution.events.sqs-queue-url", queueUrl(endpoint, "execution-events.fifo")),
           Map.entry("execution.events.sqs-endpoint", endpoint),
           Map.entry("execution.events.sns-topic-arn", "arn:aws:sns:us-east-1:000000000000:execution-events.fifo"),
